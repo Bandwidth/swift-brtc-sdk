@@ -108,6 +108,24 @@ final class SignalingClientTests: XCTestCase {
         )
     }
 
+    func testUniqueIdPassedToInitIsUsedByEveryClient() async throws {
+        var capturedURLs: [URL] = []
+        let factory: (URL) -> (any WebSocketProtocol, URLSession?) = { url in
+            capturedURLs.append(url)
+            return (MockWebSocket(), nil)
+        }
+
+        // BandwidthRTCClient builds a fresh SignalingClient per session, handing each the same id
+        let first = SignalingClient(webSocketFactory: factory, uniqueId: "instance-id")
+        try await first.connect(authParams: validAuthParams, options: nil)
+        await first.disconnect()
+        let second = SignalingClient(webSocketFactory: factory, uniqueId: "instance-id")
+        try await second.connect(authParams: validAuthParams, options: nil)
+        await second.disconnect()
+
+        XCTAssertEqual(capturedURLs.compactMap { uniqueIdOf($0) }, ["instance-id", "instance-id"])
+    }
+
     // MARK: - Disconnect
 
     func testDisconnectSetsNotConnected() async throws {
