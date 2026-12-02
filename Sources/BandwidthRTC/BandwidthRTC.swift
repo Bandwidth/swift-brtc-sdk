@@ -188,7 +188,17 @@ public final class BandwidthRTCClient: @unchecked Sendable {
 
     // MARK: - Internal Components
 
+    /// Identifies this SDK instance to the gateway, which derives the device identity from it.
+    /// Generated once and sent on every connect(), including reconnects; each of those builds a
+    /// new SignalingClient (the previous one is dropped when its session is torn down), so the id
+    /// lives here rather than in the signaling client. A new BandwidthRTCClient gets a new id.
+    private let uniqueId = UUID().uuidString
+
     var signaling: (any SignalingClientProtocol)?
+    /// Test seam: lets unit tests capture the gateway URL (and so the `uniqueId` query param) that
+    /// the real `SignalingClient` builds, without opening a network connection. `nil` in production,
+    /// which keeps `SignalingClient`'s own default URLSession-backed factory.
+    var webSocketFactory: ((URL) -> (any WebSocketProtocol, URLSession?))?
     var peerConnectionManager: (any PeerConnectionManagerProtocol)?
     private var options: RtcOptions?
     private var authParams: RtcAuthParams?
@@ -341,7 +351,12 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         if let injected = self.signaling {
             sig = injected
         } else {
-            let newSig = SignalingClient()
+            let newSig: SignalingClient
+            if let webSocketFactory = self.webSocketFactory {
+                newSig = SignalingClient(webSocketFactory: webSocketFactory, uniqueId: uniqueId)
+            } else {
+                newSig = SignalingClient(uniqueId: uniqueId)
+            }
             self.signaling = newSig
             sig = newSig
         }

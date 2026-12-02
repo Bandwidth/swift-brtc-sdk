@@ -58,6 +58,12 @@ actor SignalingClient {
     private let diagnostics: DiagnosticsBatcher
     private let diagnosticsFlushInterval: TimeInterval
 
+    /// Sent as the `uniqueId` query param on every connect(). The gateway derives the device
+    /// identity from it, so it must not change between connects. BandwidthRTCClient builds a new
+    /// SignalingClient after a session is torn down and passes its own per-instance id in; the
+    /// default only covers a client used on its own, where it is still one id per client.
+    private let uniqueId: String
+
     // JSON-RPC request/response correlation
     private var pendingRequests: [String: CheckedContinuation<AnyCodable?, Error>] = [:]
     private var nextRequestId: Int = 1
@@ -76,11 +82,13 @@ actor SignalingClient {
             return (session.webSocketTask(with: url), session)
         },
         diagnosticsFlushInterval: TimeInterval = defaultDiagnosticsFlushInterval,
-        diagnostics: DiagnosticsBatcher = DiagnosticsBatcher()
+        diagnostics: DiagnosticsBatcher = DiagnosticsBatcher(),
+        uniqueId: String = UUID().uuidString
     ) {
         self.webSocketFactory = webSocketFactory
         self.diagnosticsFlushInterval = diagnosticsFlushInterval
         self.diagnostics = diagnostics
+        self.uniqueId = uniqueId
     }
 
     deinit {
@@ -95,7 +103,6 @@ actor SignalingClient {
         guard !isConnected else { throw BandwidthRTCError.alreadyConnected }
 
         let baseURL = options?.websocketUrl ?? defaultGatewayURL
-        let uniqueId = UUID().uuidString
 
         guard var components = URLComponents(string: baseURL),
               components.scheme != nil,
