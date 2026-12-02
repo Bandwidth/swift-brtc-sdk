@@ -77,6 +77,37 @@ final class SignalingClientTests: XCTestCase {
         }
     }
 
+    // MARK: - Connection — uniqueId
+
+    private func uniqueIdOf(_ url: URL) -> String? {
+        return URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems?.first(where: { $0.name == "uniqueId" })?.value
+    }
+
+    func testUniqueIdIsStableAcrossConnectsOnSameClient() async throws {
+        var capturedURLs: [URL] = []
+        let sut = SignalingClient { url in
+            capturedURLs.append(url)
+            return (MockWebSocket(), nil)
+        }
+
+        try await sut.connect(authParams: validAuthParams, options: nil)
+        await sut.disconnect()
+        try await sut.connect(authParams: validAuthParams, options: nil)
+        await sut.disconnect()
+
+        XCTAssertEqual(capturedURLs.count, 2)
+        guard capturedURLs.count == 2 else {
+            return
+        }
+        XCTAssertNotNil(uniqueIdOf(capturedURLs[0]))
+        XCTAssertEqual(
+            uniqueIdOf(capturedURLs[0]),
+            uniqueIdOf(capturedURLs[1]),
+            "uniqueId must be reused on every connect of the same client"
+        )
+    }
+
     // MARK: - Disconnect
 
     func testDisconnectSetsNotConnected() async throws {

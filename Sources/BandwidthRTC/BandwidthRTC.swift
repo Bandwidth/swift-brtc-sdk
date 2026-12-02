@@ -189,6 +189,10 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     // MARK: - Internal Components
 
     var signaling: (any SignalingClientProtocol)?
+    /// Test seam: lets unit tests capture the gateway URL (and so the `uniqueId` query param) that
+    /// the real `SignalingClient` builds, without opening a network connection. `nil` in production,
+    /// which keeps `SignalingClient`'s own default URLSession-backed factory.
+    var webSocketFactory: ((URL) -> (any WebSocketProtocol, URLSession?))?
     var peerConnectionManager: (any PeerConnectionManagerProtocol)?
     private var options: RtcOptions?
     private var authParams: RtcAuthParams?
@@ -341,7 +345,12 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         if let injected = self.signaling {
             sig = injected
         } else {
-            let newSig = SignalingClient()
+            let newSig: SignalingClient
+            if let webSocketFactory = self.webSocketFactory {
+                newSig = SignalingClient(webSocketFactory: webSocketFactory)
+            } else {
+                newSig = SignalingClient()
+            }
             self.signaling = newSig
             sig = newSig
         }
