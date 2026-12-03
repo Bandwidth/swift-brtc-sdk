@@ -199,9 +199,9 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     // MARK: - State
 
     private(set) public var isConnected = false
-    /// True while an outbound or inbound call is active.
-    /// Guards against processing stale SDP offers after hangup.
-    private(set) var hasActiveCall = false
+    /// Which call streams the application has been given, and which of them it ended with
+    /// `hangupConnection()`; see `EndedCallStreams`.
+    let endedCallStreams = EndedCallStreams()
 
     /// Owns whether a reconnect is running, whether the application asked to disconnect, and
     /// the last close's HTTP status. See `ReconnectState` for why this needs real
@@ -372,9 +372,16 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         // The old call streams never fire onStreamUnavailable once their peer connections close
         await endInCallStatsTrace(reason: "reconnect")
         let pcMgr = try preparePeerConnectionManager()
+        // The previous session's streams are gone with its peer connections
+        endedCallStreams.reset()
 
         // Wire up peer connection callbacks
         pcMgr.onStreamAvailable = { [weak self] stream, mediaTypes, trackMetadata in
+            // A stream the application held when it hung up is not presented again
+            guard let self, self.endedCallStreams.shouldPresent(stream.streamId) else {
+                Logger.shared.info("Stream \(stream.streamId) belongs to a call the application hung up - not presented again")
+                return
+            }
             let rtcStream = RtcStream(
                 mediaStream: stream,
                 mediaTypes: mediaTypes,
@@ -383,11 +390,12 @@ public final class BandwidthRTCClient: @unchecked Sendable {
                 autoAccepted: trackMetadata?.autoAccepted,
                 tags: trackMetadata?.tags
             )
-            self?.callStreamAvailable(stream.streamId)
+            self.callStreamAvailable(stream.streamId)
             // Always fire raw callback for backward compatibility
-            self?.onStreamAvailable?(rtcStream)
+            self.onStreamAvailable?(rtcStream)
         }
         pcMgr.onStreamUnavailable = { [weak self] streamId in
+            self?.endedCallStreams.streamEnded(streamId)
             self?.callStreamUnavailable(streamId)
             self?.onStreamUnavailable?(streamId)
         }
@@ -397,8 +405,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         pcMgr.onSubscribingIceConnectionStateChange = { [weak self] state in
             Logger.shared.info("Subscribe ICE state changed: \(state.rawValue)")
             if state == .disconnected || state == .failed {
-                Logger.shared.info("Subscribe ICE disconnected/failed — remote side likely hung up, clearing active call")
-                self?.hasActiveCall = false
+                Logger.shared.info("Subscribe ICE disconnected/failed — remote side likely hung up")
                 self?.onRemoteDisconnected?()
             }
         }
@@ -426,7 +433,6 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         }
 
         isConnected = true
-        hasActiveCall = true
         Logger.shared.info("Connected to BRTC (endpoint=\(mediaResult.endpointId ?? "unknown"))")
         startCallStatsTrace()
 
@@ -485,7 +491,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         await endCallStatsTrace(reason: "session cleanup")
         await endInCallStatsTrace(reason: "session cleanup")
         isConnected = false
-        hasActiveCall = false
+        endedCallStreams.reset()
         peerConnectionManager?.cleanup()
         peerConnectionManager = nil
         _ = mixingDevice?.terminateDevice()
@@ -983,7 +989,6 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// Request an outbound connection to a phone number, endpoint, or call ID.
     public func requestOutboundConnection(id: String, type: EndpointType) async throws -> OutboundConnectionResult {
         guard let sig = signaling, isConnected else { throw BandwidthRTCError.notConnected }
-        hasActiveCall = true
         return try await sig.requestOutboundConnection(id: id, type: type)
     }
 
@@ -992,8 +997,10 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         guard let sig = signaling, isConnected else { throw BandwidthRTCError.notConnected }
         Logger.shared.info("hangupConnection called (endpoint=\(endpoint), type=\(type))")
         let result = try await sig.hangupConnection(endpoint: endpoint, type: type)
-        Logger.shared.info("hangupConnection succeeded (result=\(result.result ?? "nil")) — clearing active call")
-        hasActiveCall = false
+        Logger.shared.info("hangupConnection succeeded (result=\(result.result ?? "nil"))")
+        // The gateway ends the current call whatever the parameters say; the streams the
+        // application holds now are that call's, and are not presented again
+        endedCallStreams.hangupSucceeded()
         return result
     }
 
@@ -1080,7 +1087,6 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             let closeCode = info?.closeCode
             Logger.shared.warn("WebSocket closed (status=\(status.map(String.init) ?? "none"), closeCode=\(closeCode.map(String.init) ?? "none"))")
             self.isConnected = false
-            self.hasActiveCall = false
             self.reconnectState.setLastCloseStatusCode(status)
             self.reconnectState.setLastCloseCode(closeCode)
             // The peer connections are dead but are kept (along with the audio device and the
@@ -1098,11 +1104,6 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// gateways, is the existing subscribe renegotiation.
     private func handleSdpOffer(_ data: Data) async {
         Logger.shared.debug(">>> SDP offer received (\(data.count) bytes)")
-
-        guard hasActiveCall else {
-            Logger.shared.info("Ignoring SDP offer — no active call (post-hangup)")
-            return
-        }
 
         guard let pcManager = peerConnectionManager, let sig = signaling else {
             Logger.shared.error("SDP offer received but pcManager or signaling is nil")
