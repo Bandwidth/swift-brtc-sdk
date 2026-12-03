@@ -315,6 +315,80 @@ final class TrackMetadataLookupTests: XCTestCase {
         assertDetails(reported.entry(for: "call-2")?.metadata, equal: call2Details)
     }
 
+    /// Both fields, with entries that differ for the same call: the entry under the stream id is
+    /// the one the app gets, and the entry under the track id is not used.
+    func test_R112_whenTheTwoFieldsDifferTheStreamIdEntryWins() async throws {
+        let sut = PeerConnectionManager(options: nil, audioDevice: nil)
+        managers.append(sut)
+        try sut.setupSubscribingPeerConnection()
+        let reported = Reported()
+        sut.onStreamAvailable = { stream, _, metadata in
+            reported.add(stream, metadata)
+        }
+        let gateway = try makePeer(delegate: nil)
+        XCTAssertNotNil(gateway.add(makeTrack("call-1-track"), streamIds: ["call-1"]))
+
+        let firstOffer = try await offer(from: gateway)
+        let answer = try await sut.handleSubscribeSdpOffer(
+            sdpOffer: firstOffer.sdp,
+            sdpRevision: 1,
+            metadata: ["call-1-track": call2Details],
+            streamMetadata: ["call-1": call1Details]
+        )
+        try await setRemote(RTCSessionDescription(type: .answer, sdp: answer), on: gateway)
+        await waitUntil("call 1 reported") { reported.entry(for: "call-1") != nil }
+        assertDetails(reported.entry(for: "call-1")?.metadata, equal: call1Details)
+    }
+
+    /// A replayed offer for a call already reported leaves its `trackMetadata` entry pending under
+    /// the first call's track id, the id a reused receiver keeps. The second call on that media
+    /// section, with no `streamMetadata`, gets its own entry, found through the offer's `a=msid`
+    /// track id, not the stale one under the receiver's track id.
+    func test_R112_R37_staleEntryUnderTheReusedReceiversTrackIdDoesNotWinOverTheNewCallsOwn() async throws {
+        let sut = PeerConnectionManager(options: nil, audioDevice: nil)
+        managers.append(sut)
+        try sut.setupSubscribingPeerConnection()
+        let reported = Reported()
+        sut.onStreamAvailable = { stream, _, metadata in
+            reported.add(stream, metadata)
+        }
+        let gateway = try makePeer(delegate: nil)
+        let rtpSender = try XCTUnwrap(gateway.add(makeTrack("call-1-track"), streamIds: ["call-1"]))
+
+        // Call 1, reported with its entry
+        let firstOffer = try await offer(from: gateway)
+        let firstAnswer = try await sut.handleSubscribeSdpOffer(
+            sdpOffer: firstOffer.sdp,
+            sdpRevision: 1,
+            metadata: ["call-1-track": call1Details]
+        )
+        try await setRemote(RTCSessionDescription(type: .answer, sdp: firstAnswer), on: gateway)
+        await waitUntil("call 1 reported") { reported.entry(for: "call-1") != nil }
+        assertDetails(reported.entry(for: "call-1")?.metadata, equal: call1Details)
+
+        // Call 1's offer again, with the same entry: the stream is already held, so nothing is
+        // reported and the entry stays pending
+        let replayedOffer = try await offer(from: gateway)
+        let replayedAnswer = try await sut.handleSubscribeSdpOffer(
+            sdpOffer: replayedOffer.sdp,
+            sdpRevision: 2,
+            metadata: ["call-1-track": call1Details]
+        )
+        try await setRemote(RTCSessionDescription(type: .answer, sdp: replayedAnswer), on: gateway)
+
+        // Call 2, on the same media section, with only its own trackMetadata entry
+        let secondOffer = try await secondCallOnTheSameSection(gateway, rtpSender: rtpSender)
+        _ = try await sut.handleSubscribeSdpOffer(
+            sdpOffer: secondOffer.sdp,
+            sdpRevision: 3,
+            metadata: ["call-2-track": call2Details]
+        )
+        await waitUntil("call 2 reported") { reported.entry(for: "call-2") != nil }
+        let second = try XCTUnwrap(reported.entry(for: "call-2"))
+        XCTAssertEqual(second.trackIds, ["call-1-track"], "the receiver kept the first call's track id")
+        assertDetails(second.metadata, equal: call2Details)
+    }
+
     /// Two calls offered at once, each on a media section whose receiver the subscribe peer already
     /// has (two earlier calls used them). Neither reported track id matches a key of the offer's
     /// details, so both entries are pending together: each call must get its own details, none
