@@ -114,6 +114,10 @@ Once `disconnect()` has started running, none of them is delivered. `disconnect(
 later. From a main-actor Task that is after the rest of the current batch has been delivered;
 from another Task, some of the rest may still come first.
 
+Do not block the main thread waiting for `disconnect()`. On a connected session it reads the
+final call stats, whose result is delivered on the main queue; if the main thread is blocked,
+that read gives up after its own timeout and `disconnect()` completes after a short delay.
+
 `onReady` is called once per session, at the first `ready` the gateway sends for it; it is not
 called again after a reconnection.
 

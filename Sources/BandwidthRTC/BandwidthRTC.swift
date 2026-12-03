@@ -644,6 +644,11 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// recovering a lost connection, local media stops and the audio device is released at once;
     /// the `leave` is sent as soon as the session is back, and if the recovery fails nothing more
     /// is sent (no connection is made just to leave).
+    ///
+    /// Do not block the main thread waiting for `disconnect()`: on a connected session it reads
+    /// the final call stats, whose result is delivered on the main queue. If the main thread is
+    /// blocked, that read gives up after its own timeout and `disconnect()` completes after a
+    /// short delay.
     public func disconnect() async {
         let was = lifecycle.requestLeave()
         // A recovery waiting for gateway offers to be applied stops waiting (after requestLeave,
