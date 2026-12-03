@@ -212,6 +212,51 @@ final class OfferAfterHangupTests: XCTestCase {
         XCTAssertEqual(seen.unavailable, ["call-1"])
     }
 
+    /// A call waiting for this device: the gateway sends its subscribe offer right after the SDK
+    /// answered the two offers of a first connect's setup, before connect() has finished. The
+    /// offer is applied and answered, and the call is presented with its details.
+    func test_R103_offerRightAfterAFirstConnectsAnswersIsAppliedAnsweredAndPresented() async throws {
+        let sig = MockSignalingClient()
+        let pcm = MockPeerConnectionManager()
+        let sut = BandwidthRTCClient(signaling: sig, peerConnectionManager: pcm, audioDevice: MockMixingAudioDevice())
+        let seen = Seen()
+        sut.onStreamAvailable = { stream in
+            seen.available(stream)
+        }
+        let factory = self.factory
+        pcm.onHandleSubscribeSdpOffer = { [weak pcm] in
+            let stream = factory.mediaStream(withStreamId: "waiting-call")
+            pcm?.onStreamAvailable?(stream, [.audio], TrackMetadata(from: "+15550000009", fromType: "phoneNumber", autoAccepted: true))
+        }
+        let sent = LockedFlag()
+        let notification = try JSONSerialization.data(withJSONObject: [
+            "peerType": "subscribe",
+            "sdpOffer": "gateway-subscribe-offer-1",
+            "sdpRevision": 1,
+        ] as [String: Any])
+        sig.onAnswerSdp = { [weak sig, weak pcm] peerType in
+            // The SDK's own answer to the setup's subscribe offer: the gateway's offer comes now,
+            // and the setup goes on once that offer has been applied (or the wait runs out)
+            guard peerType == "subscribe", sent.setOnce() else {
+                return
+            }
+            sig?.triggerEvent("sdpOffer", data: notification)
+            let deadline = Date().addingTimeInterval(2)
+            while Date() < deadline, (pcm?.handleSubscribeSdpOfferCallCount ?? 0) == 0 {
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+        }
+
+        try await sut.connect(authParams: RtcAuthParams(endpointToken: "offer-during-setup"))
+
+        let answered = await eventually(timeout: 5) { sig.answerSdpCalls.filter { $0.peerType == "subscribe" }.count == 2 }
+        XCTAssertTrue(answered, "a second answerSdp(subscribe) for the gateway's offer")
+        XCTAssertEqual(pcm.handleSubscribeSdpOfferCallCount, 1, "the offer is applied")
+        let presented = await eventually(timeout: 5) { seen.available == ["waiting-call"] }
+        XCTAssertTrue(presented, "the waiting call is presented once")
+        XCTAssertEqual(seen.from("waiting-call"), "+15550000009")
+    }
+
     /// A hang-up that fails marks nothing as ended: a later offer that brings the stream presents
     /// it as usual.
     func testHangupThatFailsMarksNothingEnded() async throws {
@@ -246,5 +291,24 @@ final class OfferAfterHangupTests: XCTestCase {
 
         let presented = await eventually(timeout: 5) { self.count(self.seen.available, "call-1") == 2 }
         XCTAssertTrue(presented, "a new session presents the id again")
+    }
+}
+
+/// Set once, by whichever caller gets there first.
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isSet = false
+
+    /// True for the first caller only.
+    func setOnce() -> Bool {
+        lock.lock()
+        defer {
+            lock.unlock()
+        }
+        if isSet {
+            return false
+        }
+        isSet = true
+        return true
     }
 }

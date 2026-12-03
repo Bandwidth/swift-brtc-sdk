@@ -117,9 +117,31 @@ final class MockSignalingClient: @unchecked Sendable, SignalingClientProtocol {
         lock.lock()
         answerSdpCalls.append((sdpAnswer: sdpAnswer, peerType: peerType))
         let error = shouldThrowOnAnswerSdp
+        let hook = onAnswerSdp
         lock.unlock()
+        if let hook {
+            await hook(peerType)
+        }
         if let error { throw error }
     }
+
+    /// Runs (and is awaited) inside answerSdp after the call is recorded, with its peer type.
+    /// Lets a test send a gateway notification at an exact point of the SDK's own setup.
+    var onAnswerSdp: (@Sendable (String) async -> Void)? {
+        get {
+            lock.lock()
+            defer {
+                lock.unlock()
+            }
+            return answerSdpHook
+        }
+        set {
+            lock.lock()
+            answerSdpHook = newValue
+            lock.unlock()
+        }
+    }
+    private var answerSdpHook: (@Sendable (String) async -> Void)?
 
     func requestOutboundConnection(id: String, type: EndpointType) async throws -> OutboundConnectionResult {
         lock.lock()
