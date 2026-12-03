@@ -27,7 +27,8 @@ protocol PeerConnectionManagerProtocol: AnyObject, Sendable {
     func handleSubscribeSdpOffer(
         sdpOffer: String,
         sdpRevision: Int?,
-        metadata: [String: TrackMetadata]?
+        metadata: [String: TrackMetadata]?,
+        streamMetadata: [String: TrackMetadata]?
     ) async throws -> String
     func handlePublishSdpOffer(sdpOffer: String, sdpRevision: Int?) async throws -> String
     func setAudioEnabled(_ enabled: Bool)

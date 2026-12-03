@@ -209,7 +209,7 @@ final class TrackMetadataLookupTests: XCTestCase {
 
     /// Two calls in one session through the SDK's subscribe peer, the second on the first call's
     /// media section. Each stream must be reported with its own call's details.
-    func testSecondCallOnAReusedReceiverTrackGetsItsOwnCallerDetails() async throws {
+    func test_R39_secondCallOnAReusedReceiverTrackGetsItsOwnCallerDetails() async throws {
         let sut = PeerConnectionManager(options: nil, audioDevice: nil)
         managers.append(sut)
         try sut.setupSubscribingPeerConnection()
@@ -244,10 +244,10 @@ final class TrackMetadataLookupTests: XCTestCase {
         assertDetails(second.metadata, equal: call2Details)
     }
 
-    /// The gateway also lists a call's details under its stream id (an additive entry that older
-    /// SDKs ignore). With only that entry, each stream is still reported with its own call's
-    /// details, for the first call and for the second on the reused media section.
-    func testCallerDetailsListedUnderTheStreamIdAreFoundForEachCall() async throws {
+    /// A gateway that also lists a call's details by stream id (`streamMetadata` on the offer, a
+    /// field older SDKs ignore). With only that field, each stream is still reported with its own
+    /// call's details, for the first call and for the second on the reused media section.
+    func test_R112_callerDetailsListedOnlyByStreamIdAreFoundForEachCall() async throws {
         let sut = PeerConnectionManager(options: nil, audioDevice: nil)
         managers.append(sut)
         try sut.setupSubscribingPeerConnection()
@@ -262,7 +262,8 @@ final class TrackMetadataLookupTests: XCTestCase {
         let firstAnswer = try await sut.handleSubscribeSdpOffer(
             sdpOffer: firstOffer.sdp,
             sdpRevision: 1,
-            metadata: ["call-1": call1Details]
+            metadata: nil,
+            streamMetadata: ["call-1": call1Details]
         )
         try await setRemote(RTCSessionDescription(type: .answer, sdp: firstAnswer), on: gateway)
         await waitUntil("call 1 reported") { reported.entry(for: "call-1") != nil }
@@ -272,15 +273,16 @@ final class TrackMetadataLookupTests: XCTestCase {
         _ = try await sut.handleSubscribeSdpOffer(
             sdpOffer: secondOffer.sdp,
             sdpRevision: 2,
-            metadata: ["call-2": call2Details]
+            metadata: nil,
+            streamMetadata: ["call-2": call2Details]
         )
         await waitUntil("call 2 reported") { reported.entry(for: "call-2") != nil }
         assertDetails(reported.entry(for: "call-2")?.metadata, equal: call2Details)
     }
 
-    /// Both entries, as a gateway with the additive entry sends them: the details are found once
-    /// and the second call still gets its own.
-    func testCallerDetailsListedUnderBothIdsAreFoundForEachCall() async throws {
+    /// Both fields, as a gateway with `streamMetadata` sends them: the details are found once and
+    /// the second call still gets its own.
+    func test_R112_callerDetailsListedByTrackIdAndByStreamIdAreFoundOnceForEachCall() async throws {
         let sut = PeerConnectionManager(options: nil, audioDevice: nil)
         managers.append(sut)
         try sut.setupSubscribingPeerConnection()
@@ -295,7 +297,8 @@ final class TrackMetadataLookupTests: XCTestCase {
         let firstAnswer = try await sut.handleSubscribeSdpOffer(
             sdpOffer: firstOffer.sdp,
             sdpRevision: 1,
-            metadata: ["call-1-track": call1Details, "call-1": call1Details]
+            metadata: ["call-1-track": call1Details],
+            streamMetadata: ["call-1": call1Details]
         )
         try await setRemote(RTCSessionDescription(type: .answer, sdp: firstAnswer), on: gateway)
         await waitUntil("call 1 reported") { reported.entry(for: "call-1") != nil }
@@ -305,10 +308,116 @@ final class TrackMetadataLookupTests: XCTestCase {
         _ = try await sut.handleSubscribeSdpOffer(
             sdpOffer: secondOffer.sdp,
             sdpRevision: 2,
-            metadata: ["call-2-track": call2Details, "call-2": call2Details]
+            metadata: ["call-2-track": call2Details],
+            streamMetadata: ["call-2": call2Details]
         )
         await waitUntil("call 2 reported") { reported.entry(for: "call-2") != nil }
         assertDetails(reported.entry(for: "call-2")?.metadata, equal: call2Details)
+    }
+
+    /// Two calls offered at once, each on a media section whose receiver the subscribe peer already
+    /// has (two earlier calls used them). Neither reported track id matches a key of the offer's
+    /// details, so both entries are pending together: each call must get its own details, none
+    /// missing and none swapped.
+    func test_R99_twoCallsOfferedAtOnceOnReusedReceiversEachGetTheirOwnDetails() async throws {
+        let sut = PeerConnectionManager(options: nil, audioDevice: nil)
+        managers.append(sut)
+        try sut.setupSubscribingPeerConnection()
+        let reported = Reported()
+        sut.onStreamAvailable = { stream, _, metadata in
+            reported.add(stream, metadata)
+        }
+        let gateway = try makePeer(delegate: nil)
+        let senderA = try XCTUnwrap(gateway.add(makeTrack("call-1-track"), streamIds: ["call-1"]))
+        let senderB = try XCTUnwrap(gateway.add(makeTrack("call-2-track"), streamIds: ["call-2"]))
+
+        // The two earlier calls
+        let firstOffer = try await offer(from: gateway)
+        let firstAnswer = try await sut.handleSubscribeSdpOffer(
+            sdpOffer: firstOffer.sdp,
+            sdpRevision: 1,
+            metadata: ["call-1-track": call1Details, "call-2-track": call2Details]
+        )
+        try await setRemote(RTCSessionDescription(type: .answer, sdp: firstAnswer), on: gateway)
+        await waitUntil("calls 1 and 2 reported") { reported.entry(for: "call-1") != nil && reported.entry(for: "call-2") != nil }
+
+        // Calls 3 and 4 at once, on the same two media sections
+        let call3Details = TrackMetadata(from: "+15550000003", fromType: "phoneNumber", autoAccepted: true, tags: "third")
+        let call4Details = TrackMetadata(from: "+15550000004", fromType: "phoneNumber", autoAccepted: false, tags: "fourth")
+        senderA.track = makeTrack("call-3-track")
+        senderA.streamIds = ["call-3"]
+        senderB.track = makeTrack("call-4-track")
+        senderB.streamIds = ["call-4"]
+        let reused = try await offer(from: gateway)
+        let sdp = reused.sdp
+            .replacingOccurrences(of: "call-1-track", with: "call-3-track")
+            .replacingOccurrences(of: "call-2-track", with: "call-4-track")
+        XCTAssertTrue(sdp.contains("a=msid:call-3 call-3-track"))
+        XCTAssertTrue(sdp.contains("a=msid:call-4 call-4-track"))
+        XCTAssertEqual(sdp.components(separatedBy: "\r\n").filter { $0.hasPrefix("m=audio") }.count, 2, "two media sections, both reused")
+        _ = try await sut.handleSubscribeSdpOffer(
+            sdpOffer: sdp,
+            sdpRevision: 2,
+            metadata: ["call-3-track": call3Details, "call-4-track": call4Details]
+        )
+        await waitUntil("calls 3 and 4 reported") { reported.entry(for: "call-3") != nil && reported.entry(for: "call-4") != nil }
+
+        assertDetails(reported.entry(for: "call-3")?.metadata, equal: call3Details)
+        assertDetails(reported.entry(for: "call-4")?.metadata, equal: call4Details)
+    }
+
+    /// The last resort, as before: details listed only under the id of the track the receiver
+    /// reported (the reused receiver's id) are still found.
+    func test_R112_detailsUnderTheReceiversTrackIdAreTheLastResort() async throws {
+        let sut = PeerConnectionManager(options: nil, audioDevice: nil)
+        managers.append(sut)
+        try sut.setupSubscribingPeerConnection()
+        let reported = Reported()
+        sut.onStreamAvailable = { stream, _, metadata in
+            reported.add(stream, metadata)
+        }
+        let gateway = try makePeer(delegate: nil)
+        let rtpSender = try XCTUnwrap(gateway.add(makeTrack("call-1-track"), streamIds: ["call-1"]))
+
+        let firstOffer = try await offer(from: gateway)
+        let firstAnswer = try await sut.handleSubscribeSdpOffer(
+            sdpOffer: firstOffer.sdp,
+            sdpRevision: 1,
+            metadata: ["call-1-track": call1Details]
+        )
+        try await setRemote(RTCSessionDescription(type: .answer, sdp: firstAnswer), on: gateway)
+        await waitUntil("call 1 reported") { reported.entry(for: "call-1") != nil }
+
+        let secondOffer = try await secondCallOnTheSameSection(gateway, rtpSender: rtpSender)
+        _ = try await sut.handleSubscribeSdpOffer(
+            sdpOffer: secondOffer.sdp,
+            sdpRevision: 2,
+            metadata: ["call-1-track": call2Details]
+        )
+        await waitUntil("call 2 reported") { reported.entry(for: "call-2") != nil }
+        assertDetails(reported.entry(for: "call-2")?.metadata, equal: call2Details)
+    }
+
+    /// The gateway's `sdpOffer` notification: `streamMetadata` is read beside `trackMetadata`, and
+    /// a notification without it (every gateway deployed today) still decodes.
+    func test_R112_sdpOfferNotificationReadsStreamMetadataWhenPresent() throws {
+        let withField = """
+        {"peerType":"subscribe","sdpOffer":"v=0","sdpRevision":2,
+         "trackMetadata":{"call-2-track":{"from":"+15550000002","fromType":"phoneNumber","tags":"second"}},
+         "streamMetadata":{"call-2":{"from":"+15550000002","fromType":"phoneNumber","autoAccepted":false,"tags":"second"}}}
+        """
+        let decoded = try JSONDecoder().decode(SDPOfferNotification.self, from: Data(withField.utf8))
+        XCTAssertEqual(decoded.streamMetadata?["call-2"]?.from, "+15550000002")
+        XCTAssertEqual(decoded.streamMetadata?["call-2"]?.autoAccepted, false)
+        XCTAssertEqual(decoded.trackMetadata?["call-2-track"]?.tags, "second")
+
+        let withoutField = """
+        {"peerType":"subscribe","sdpOffer":"v=0","sdpRevision":2,
+         "trackMetadata":{"call-2-track":{"from":"+15550000002"}}}
+        """
+        let legacy = try JSONDecoder().decode(SDPOfferNotification.self, from: Data(withoutField.utf8))
+        XCTAssertNil(legacy.streamMetadata)
+        XCTAssertEqual(legacy.trackMetadata?["call-2-track"]?.from, "+15550000002")
     }
 
     /// Settles the platform question the test above rests on, with no SDK code: when an offer

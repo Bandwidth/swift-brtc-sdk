@@ -1140,7 +1140,8 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             let answerSdp = try await pcManager.handleSubscribeSdpOffer(
                 sdpOffer: notification.sdpOffer,
                 sdpRevision: notification.sdpRevision,
-                metadata: notification.trackMetadata
+                metadata: notification.trackMetadata,
+                streamMetadata: notification.streamMetadata
             )
 
             try await sig.answerSdp(sdpAnswer: answerSdp, peerType: "subscribe")
