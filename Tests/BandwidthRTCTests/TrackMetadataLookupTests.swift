@@ -244,6 +244,73 @@ final class TrackMetadataLookupTests: XCTestCase {
         assertDetails(second.metadata, equal: call2Details)
     }
 
+    /// The gateway also lists a call's details under its stream id (an additive entry that older
+    /// SDKs ignore). With only that entry, each stream is still reported with its own call's
+    /// details, for the first call and for the second on the reused media section.
+    func testCallerDetailsListedUnderTheStreamIdAreFoundForEachCall() async throws {
+        let sut = PeerConnectionManager(options: nil, audioDevice: nil)
+        managers.append(sut)
+        try sut.setupSubscribingPeerConnection()
+        let reported = Reported()
+        sut.onStreamAvailable = { stream, _, metadata in
+            reported.add(stream, metadata)
+        }
+        let gateway = try makePeer(delegate: nil)
+        let rtpSender = try XCTUnwrap(gateway.add(makeTrack("call-1-track"), streamIds: ["call-1"]))
+
+        let firstOffer = try await offer(from: gateway)
+        let firstAnswer = try await sut.handleSubscribeSdpOffer(
+            sdpOffer: firstOffer.sdp,
+            sdpRevision: 1,
+            metadata: ["call-1": call1Details]
+        )
+        try await setRemote(RTCSessionDescription(type: .answer, sdp: firstAnswer), on: gateway)
+        await waitUntil("call 1 reported") { reported.entry(for: "call-1") != nil }
+        assertDetails(reported.entry(for: "call-1")?.metadata, equal: call1Details)
+
+        let secondOffer = try await secondCallOnTheSameSection(gateway, rtpSender: rtpSender)
+        _ = try await sut.handleSubscribeSdpOffer(
+            sdpOffer: secondOffer.sdp,
+            sdpRevision: 2,
+            metadata: ["call-2": call2Details]
+        )
+        await waitUntil("call 2 reported") { reported.entry(for: "call-2") != nil }
+        assertDetails(reported.entry(for: "call-2")?.metadata, equal: call2Details)
+    }
+
+    /// Both entries, as a gateway with the additive entry sends them: the details are found once
+    /// and the second call still gets its own.
+    func testCallerDetailsListedUnderBothIdsAreFoundForEachCall() async throws {
+        let sut = PeerConnectionManager(options: nil, audioDevice: nil)
+        managers.append(sut)
+        try sut.setupSubscribingPeerConnection()
+        let reported = Reported()
+        sut.onStreamAvailable = { stream, _, metadata in
+            reported.add(stream, metadata)
+        }
+        let gateway = try makePeer(delegate: nil)
+        let rtpSender = try XCTUnwrap(gateway.add(makeTrack("call-1-track"), streamIds: ["call-1"]))
+
+        let firstOffer = try await offer(from: gateway)
+        let firstAnswer = try await sut.handleSubscribeSdpOffer(
+            sdpOffer: firstOffer.sdp,
+            sdpRevision: 1,
+            metadata: ["call-1-track": call1Details, "call-1": call1Details]
+        )
+        try await setRemote(RTCSessionDescription(type: .answer, sdp: firstAnswer), on: gateway)
+        await waitUntil("call 1 reported") { reported.entry(for: "call-1") != nil }
+        assertDetails(reported.entry(for: "call-1")?.metadata, equal: call1Details)
+
+        let secondOffer = try await secondCallOnTheSameSection(gateway, rtpSender: rtpSender)
+        _ = try await sut.handleSubscribeSdpOffer(
+            sdpOffer: secondOffer.sdp,
+            sdpRevision: 2,
+            metadata: ["call-2-track": call2Details, "call-2": call2Details]
+        )
+        await waitUntil("call 2 reported") { reported.entry(for: "call-2") != nil }
+        assertDetails(reported.entry(for: "call-2")?.metadata, equal: call2Details)
+    }
+
     /// Settles the platform question the test above rests on, with no SDK code: when an offer
     /// reuses a media section for a new stream and track id, which track id does the receiving
     /// peer report? This asserts the hypothesis that it keeps the first call's id
