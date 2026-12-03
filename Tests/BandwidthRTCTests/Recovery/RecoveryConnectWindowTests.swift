@@ -288,6 +288,35 @@ final class RecoveryConnectWindowTests: XCTestCase {
         XCTAssertEqual(h.events.errors, [])
     }
 
+    /// The connection is lost inside `connect()`, after the setup reply and before the session's
+    /// `ready`. `connect()` settles with the recovery's outcome, and the `ready` the server sends
+    /// on the recovery's connection is the session's one `onReady`.
+    func test_R113b_R14b_lossInsideConnectBeforeReadyGetsOnReadyOnceFromTheRecoveryConnection() async throws {
+        let h = RecoveryHarness()
+        h.recordReconnectCallbacks()
+        let received = recordReadyMetadata(h)
+        h.sig.holdRecoverSession = true
+
+        let outcome = await closeDuringTheSetupAnswers(h)
+        await waitFor("recoverSession sent") { h.sig.isRecoverSessionPending }
+        XCTAssertNil(outcome.value, "connect() waits for the recovery")
+        XCTAssertEqual(h.events.readyCount, 0)
+        h.sig.triggerEvent("ready", data: recoveryReady)
+        h.sig.releaseRecoverSession(with: .success(RecoveryHarness.recoveredResult()))
+        await waitFor("connect() settled") { outcome.value != nil }
+        await waitFor("session back") { h.state == .connected && h.reconnectedCount == 1 }
+        await waitFor("onReady") { h.events.readyCount == 1 }
+
+        if case .failure(let error)? = outcome.value {
+            XCTFail("connect() threw \(error); it should settle with the recovery's outcome")
+        }
+        h.sig.triggerEvent("ready", data: firstReady)
+        let again = await eventually(timeout: 0.3) { h.events.readyCount > 1 }
+        XCTAssertFalse(again, "once per session")
+        XCTAssertEqual(received.value.map { $0.endpointId }, ["ep-recovery"])
+        XCTAssertEqual(h.events.errors, [])
+    }
+
     /// The session had its `onReady`; a recovery's connection then brings another `ready`: no
     /// second `onReady`.
     func test_R108_readyOnTheRecoveryConnectionAfterTheSessionsOnReadyIsDropped() async throws {

@@ -296,6 +296,35 @@ final class RecoveryReconnectCallbacksTests: XCTestCase {
         XCTAssertFalse(h.sut.callStreams.contains("call-9"))
     }
 
+    /// The application keeps the main queue busy while the session ends for good: a final close
+    /// (4401) on the first recovery connection. The onReconnecting still waiting on the main
+    /// queue is not delivered once the terminal onDisconnected has been (R-122).
+    func test_R122_onReconnectingStillQueuedWhenTheSessionEndsForGoodIsNotDelivered() async throws {
+        let h = try await harness()
+        h.sig.holdRecoverSession = true
+        h.startCall(streamId: "call-1", trackId: "track-1", mid: "0")
+        let blocked = LockedBox(false)
+        let release = DispatchSemaphore(value: 0)
+        DispatchQueue.main.async {
+            blocked.value = true
+            release.wait()
+        }
+        await waitFor("main queue busy") { blocked.value }
+
+        let lossIndex = h.events.timeline.count
+        h.loseConnection()
+        await waitFor("recoverSession sent") { h.sig.isRecoverSessionPending }
+        h.loseConnection(closeCode: 4401)
+        h.sig.releaseRecoverSession(with: .failure(BandwidthRTCError.webSocketDisconnected))
+        await waitFor("terminal error, with the main queue still busy") { h.events.errors.count == 1 }
+        release.signal()
+        let reconnecting = await eventually(timeout: 0.5) { h.reconnectingCount > 0 }
+
+        XCTAssertFalse(reconnecting, "no onReconnecting after the session ended for good")
+        XCTAssertEqual(h.events.errors, [.nonRetryableClose(4401)])
+        XCTAssertEqual(h.appCallbacks(since: lossIndex), ["SU:call-1", "error"])
+    }
+
     // MARK: - R-123: neither callback after disconnect()
 
     /// (a) disconnect() while connected: neither callback.
@@ -786,8 +815,8 @@ final class RecoveryReconnectCallbacksTests: XCTestCase {
     /// The recovery's own offer brings call-1 back, and the gateway's next offer, applied before
     /// the recovery completes, removes call-1 (it ended during the outage) and adds call-2 (offered
     /// during the outage). call-1 gets onStreamUnavailable, not onStreamRecovered, and call-2 is
-    /// announced after onReconnected with its details (R-124, R-24).
-    func test_R124_R24_callBroughtBackThenRemovedBeforeTheRecoveryCompletesIsReportedEnded() async throws {
+    /// announced after onReconnected with its details (R-100 (b), R-124, R-24).
+    func test_R100b_R124_R24_callBroughtBackThenRemovedBeforeTheRecoveryCompletesIsReportedEnded() async throws {
         let h = try await harness()
         h.startCall(streamId: "call-1", trackId: "track-1", mid: "0")
         h.gatewayRestores([RestoredStream(streamId: "call-1", trackId: "track-1-recovered", mid: "0")])
