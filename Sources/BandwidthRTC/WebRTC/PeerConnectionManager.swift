@@ -971,6 +971,12 @@ extension PeerConnectionManager: RTCPeerConnectionDelegate {
 
     func peerConnection(_ peerConnection: RTCPeerConnection, didRemove stream: RTCMediaStream) {
         log.info("Stream removed: \(stream.streamId)")
+        // Only the current subscribing peer reports a call that ended. A pair retired by a
+        // recovery is closed as the recovery completes; what it reports changes nothing.
+        guard peerConnection === subscribingPC else {
+            log.debug("Stream removal on a retired peer connection - ignored")
+            return
+        }
 
         DispatchQueue.main.async { [weak self] in
             self?.onStreamUnavailable?(stream.streamId)

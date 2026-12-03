@@ -140,6 +140,17 @@ final class CallStreamRegistry: @unchecked Sendable {
         awaitingRecovery = Set(entries.keys)
     }
 
+    /// A held stream the recovery had brought back was removed again by a later offer before the
+    /// recovery completed: it counts as not brought back (`notRecovered`), unless another offer
+    /// of this recovery brings it back again (`attach`).
+    func markNotRecovered(_ streamId: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        if entries[streamId] != nil {
+            awaitingRecovery.insert(streamId)
+        }
+    }
+
     /// Ids of the held streams the finished recovery did not bring back. They are still held;
     /// the caller reports each one ended and then calls `release`.
     func notRecovered() -> [String] {

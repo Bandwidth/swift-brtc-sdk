@@ -107,8 +107,12 @@ The session reconnects (`onReconnecting`, then `onReconnected`) and a stream is 
 (`onStreamRecovered`). At the end of a reconnection the callbacks come in this order: the
 `onStreamUnavailable` / `onStreamRecovered` calls, then `onReconnected`, then the
 `onStreamAvailable` of any call offered while reconnecting. These callbacks of a completed
-reconnection, and `onReconnecting`, are called on the main queue. After `disconnect()` none of
-them is delivered.
+reconnection, and `onReconnecting`, are called on the main queue.
+
+Once `disconnect()` has started running, none of them is delivered. `disconnect()` is `async`: a
+`Task { await client.disconnect() }` started from inside one of these callbacks starts running
+later. From a main-actor Task that is after the rest of the current batch has been delivered;
+from another Task, some of the rest may still come first.
 
 `onReady` is called once per session, at the first `ready` the gateway sends for it; it is not
 called again after a reconnection.

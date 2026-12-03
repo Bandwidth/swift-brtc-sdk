@@ -133,8 +133,12 @@ private enum RecoveryAttemptOutcome {
 /// A completed recovery reports on the main queue, in this order: `onStreamUnavailable` for each
 /// call that did not come back, `onStreamRecovered` for each that did, `onReconnected`, then
 /// `onStreamAvailable` for each call that became new during the recovery. The session is back
-/// before the first of them runs, so an action made inside any of them is sent. After
-/// `disconnect()` none of them is delivered, also when it was already waiting on the main queue.
+/// before the first of them runs, so an action made inside any of them is sent. Once
+/// `disconnect()` has started running none of them is delivered, also when it was already
+/// waiting on the main queue. The batch is one block on the main queue, so a
+/// `Task { await disconnect() }` started from inside one of them on the main actor starts running
+/// after the rest of the batch has been delivered; from another Task, some of the rest may come
+/// first.
 ///
 /// Known limit: the callbacks on the main queue and those of a terminal end, which are not on it,
 /// are not ordered against each other while the application keeps the main queue busy. If the
@@ -1237,6 +1241,14 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         }
         let lifecycle = self.lifecycle
         await gatewayOffers.waitUntilNoneInProgress(unless: { lifecycle.isLeaveRequested })
+        // The manager reports the streams an offer adds or removes with DispatchQueue.main.async
+        // while the offer is applied; by the time this hop runs they have been recorded, so the
+        // completion sees every call the offers of this recovery added or removed
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async {
+                continuation.resume()
+            }
+        }
         if lifecycle.consumeLossDuringStep() {
             await sig.abandon()
             return .failed
@@ -1654,7 +1666,11 @@ public final class BandwidthRTCClient: @unchecked Sendable {
                 callStreams.release(streamId)
                 return
             }
-            Logger.shared.debug("Remote stream \(streamId) removed during recovery - decided when it completes")
+            // A stream held at the loss, removed by an offer of this recovery: it ended during
+            // the outage, also when an earlier offer of the recovery had brought it back. The
+            // completion reports it with onStreamUnavailable.
+            callStreams.markNotRecovered(streamId)
+            Logger.shared.debug("Remote stream \(streamId) removed during recovery - reported ended when it completes")
             return
         }
         guard callStreams.contains(streamId) else {

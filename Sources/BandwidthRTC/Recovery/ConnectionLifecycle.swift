@@ -49,8 +49,8 @@ enum ConnectionLoss: Equatable, CustomStringConvertible {
         }
     }
 
-    /// Close codes reserved for "do not retry". Nothing sends them today; one that ever arrives
-    /// ends the session instead of starting a recovery.
+    /// Close codes reserved for "do not retry". A close with one of them ends the session at once
+    /// instead of starting a recovery.
     static let terminalCloseCodes: Set<Int> = [4401, 4409]
 
     var isTerminal: Bool {

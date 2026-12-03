@@ -492,9 +492,40 @@ final class RecoveryReconnectCallbacksTests: XCTestCase {
         XCTAssertEqual(h.appCallbacks(since: lossIndex), ["reconnecting", "SR:call-1", "reconnected"])
     }
 
-    /// (d) disconnect() started in a Task from inside onStreamRecovered, which returns at once
-    /// (R-78). The Task runs disconnect() later, so the batch's next callbacks may come first;
-    /// once disconnect() has returned, nothing more is delivered.
+    /// (d) disconnect() started in a main-actor Task from inside onStreamRecovered, which returns
+    /// at once (R-78), as an app on the main actor does. The Task starts only once the batch has
+    /// been delivered, so the rest of the batch comes first; nothing comes after.
+    func test_R123d_R78_disconnectStartedInAMainActorTaskFromTheBatchTakesEffectAfterTheBatch() async throws {
+        let h = try await harness()
+        h.startCall(streamId: "call-1", trackId: "track-1", mid: "0")
+        h.gatewayRestores([
+            RestoredStream(streamId: "call-1", trackId: "track-1-recovered", mid: "0"),
+            RestoredStream(streamId: "call-9", trackId: "track-9", mid: "1"),
+        ])
+        let sut = h.sut
+        let events = h.events
+        let returnedAt = LockedBox<Int?>(nil)
+        sut.onStreamRecovered = { event in
+            events.streamRecovered(event)
+            Task { @MainActor in
+                await sut.disconnect()
+                returnedAt.value = events.timeline.count
+            }
+        }
+
+        let lossIndex = h.events.timeline.count
+        h.loseConnection()
+        await waitFor("disconnect() returned") { returnedAt.value != nil && h.state == .idle }
+        let mark = try XCTUnwrap(returnedAt.value)
+        let more = await eventually(timeout: 0.5) { !h.appCallbacks(since: mark).isEmpty }
+
+        XCTAssertFalse(more, "nothing after disconnect()")
+        XCTAssertEqual(h.appCallbacks(since: lossIndex), ["reconnecting", "SR:call-1", "reconnected", "SA:call-9"])
+    }
+
+    /// (d) disconnect() started in a background Task from inside onStreamRecovered (R-78). It
+    /// runs alongside the rest of the batch, so some of it may come first; once disconnect() has
+    /// returned, nothing more is delivered.
     func test_R123d_R78_disconnectStartedInATaskFromTheBatchDeliversNothingAfterItReturns() async throws {
         let h = try await harness()
         h.startCall(streamId: "call-1", trackId: "track-1", mid: "0")
