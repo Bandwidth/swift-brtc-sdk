@@ -199,9 +199,6 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     // MARK: - State
 
     private(set) public var isConnected = false
-    /// Which call streams the application has been given, and which of them it ended with
-    /// `hangupConnection()`; see `EndedCallStreams`.
-    let endedCallStreams = EndedCallStreams()
 
     /// Owns whether a reconnect is running, whether the application asked to disconnect, and
     /// the last close's HTTP status. See `ReconnectState` for why this needs real
@@ -256,8 +253,9 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// stream starts the trace, last stream ends it" has to be decided atomically.
     private let inCallLock = NSLock()
 
-    /// Ids of the subscribe call streams currently available. The in-call trace runs exactly
-    /// while this is non-empty.
+    /// Ids of the subscribe call streams currently available (held by the application): a stream
+    /// delivered again while held is not shown again. The in-call trace runs exactly while this is
+    /// non-empty. Emptied when the session's peer connections go.
     private var activeCallStreamIds: Set<String> = []
     private var inCallStatsTraceTask: Task<Void, Never>?
 
@@ -372,14 +370,16 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         // The old call streams never fire onStreamUnavailable once their peer connections close
         await endInCallStatsTrace(reason: "reconnect")
         let pcMgr = try preparePeerConnectionManager()
-        // The previous session's streams are gone with its peer connections
-        endedCallStreams.reset()
 
         // Wire up peer connection callbacks
         pcMgr.onStreamAvailable = { [weak self] stream, mediaTypes, trackMetadata in
-            // A stream the application held when it hung up is not presented again
-            guard let self, self.endedCallStreams.shouldPresent(stream.streamId) else {
-                Logger.shared.info("Stream \(stream.streamId) belongs to a call the application hung up - not presented again")
+            // Every stream new to the SDK is shown, whatever the application did before (a
+            // hang-up included). One it still holds is a duplicate and is not shown again.
+            guard let self else {
+                return
+            }
+            guard self.callStreamAvailable(stream.streamId) else {
+                Logger.shared.debug("Stream \(stream.streamId) is already held - not shown again")
                 return
             }
             let rtcStream = RtcStream(
@@ -390,12 +390,10 @@ public final class BandwidthRTCClient: @unchecked Sendable {
                 autoAccepted: trackMetadata?.autoAccepted,
                 tags: trackMetadata?.tags
             )
-            self.callStreamAvailable(stream.streamId)
             // Always fire raw callback for backward compatibility
             self.onStreamAvailable?(rtcStream)
         }
         pcMgr.onStreamUnavailable = { [weak self] streamId in
-            self?.endedCallStreams.streamEnded(streamId)
             self?.callStreamUnavailable(streamId)
             self?.onStreamUnavailable?(streamId)
         }
@@ -491,7 +489,6 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         await endCallStatsTrace(reason: "session cleanup")
         await endInCallStatsTrace(reason: "session cleanup")
         isConnected = false
-        endedCallStreams.reset()
         peerConnectionManager?.cleanup()
         peerConnectionManager = nil
         _ = mixingDevice?.terminateDevice()
@@ -542,15 +539,19 @@ public final class BandwidthRTCClient: @unchecked Sendable {
 
     // MARK: - Private: In-Call Stats Trace
 
-    /// A subscribe call stream appeared. The first one starts the trace.
-    private func callStreamAvailable(_ streamId: String) {
+    /// A subscribe call stream appeared. Returns false for one already held (shown, and its
+    /// `onStreamUnavailable` not delivered yet): a duplicate. The first one starts the trace.
+    private func callStreamAvailable(_ streamId: String) -> Bool {
         inCallLock.lock()
         defer { inCallLock.unlock() }
         let wasIdle = activeCallStreamIds.isEmpty
-        activeCallStreamIds.insert(streamId)
+        guard activeCallStreamIds.insert(streamId).inserted else {
+            return false
+        }
         if wasIdle {
             startInCallStatsTraceLocked()
         }
+        return true
     }
 
     /// A subscribe call stream went away. The last one ends the trace.
@@ -997,10 +998,9 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         guard let sig = signaling, isConnected else { throw BandwidthRTCError.notConnected }
         Logger.shared.info("hangupConnection called (endpoint=\(endpoint), type=\(type))")
         let result = try await sig.hangupConnection(endpoint: endpoint, type: type)
+        // Nothing is remembered: a stream the gateway offers afterwards is another call and is
+        // shown like any other
         Logger.shared.info("hangupConnection succeeded (result=\(result.result ?? "nil"))")
-        // The gateway ends the current call whatever the parameters say; the streams the
-        // application holds now are that call's, and are not presented again
-        endedCallStreams.hangupSucceeded()
         return result
     }
 

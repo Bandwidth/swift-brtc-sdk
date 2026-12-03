@@ -92,6 +92,11 @@ class CallService {
 | `onLocalAudioLevel` | Per-chunk Float32 mic samples (for visualization) |
 | `onRemoteAudioLevel` | Per-chunk Float32 remote playout samples (for visualization) |
 
+`onStreamAvailable` can fire at any time, including just after `hangupConnection()`: each stream is
+a call of its own, so present it or hang it up. The SDK remembers nothing about earlier hang-ups.
+On iOS with CallKit, use manual audio-session activation (`AudioProcessingOptions`
+`manualAudioSessionActivation`) so that nothing plays until CallKit activates the session.
+
 ---
 
 ## Reconnecting
