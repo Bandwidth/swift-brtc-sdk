@@ -36,12 +36,16 @@ final class RecoverySuccessTests: XCTestCase {
         let h = RecoveryHarness()
         h.sig.holdRecoverSession = true
         try await h.connect()
+        // The session's one onReady (scenario R-113)
+        h.sig.triggerEvent("ready", data: Data("{}".utf8))
+        await waitFor("the session's onReady") { h.events.readyCount == 1 }
         let answersBefore = h.sig.answerSdpCalls.count
         let readyBefore = h.events.readyCount
 
         h.loseConnection()
         await waitFor("recoverSession sent") { h.sig.isRecoverSessionPending }
-        // A gateway `ready` on the recovery socket is not passed to the application
+        // The session already had its onReady: a `ready` on the recovery's connection is not
+        // passed to the application again (scenario R-108)
         h.sig.triggerEvent("ready", data: Data("{}".utf8))
         h.sig.releaseRecoverSession(with: .success(RecoveryHarness.recoveredResult()))
         // The client reads connected from the recovery's completion, just after the state is back

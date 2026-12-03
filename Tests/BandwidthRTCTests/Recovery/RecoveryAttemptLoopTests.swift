@@ -201,6 +201,9 @@ final class RecoveryAttemptLoopTests: XCTestCase {
     private func inTwoCallsTheGatewayHasNoRecoverSession(holdRecoverSession: Bool = false) async throws -> (RecoveryHarness, RtcStream) {
         let h = RecoveryHarness()
         try await h.connect(options: RtcOptions(autoAccept: false))
+        // The session's one onReady (scenario R-113); a later `ready` is dropped (scenario R-108)
+        h.sig.triggerEvent("ready", data: Data("{}".utf8))
+        await waitFor("the session's onReady") { h.events.readyCount == 1 }
         let published = try await h.publish()
         h.startCall(streamId: "call-1", trackId: "track-1", mid: "0")
         h.startCall(streamId: "call-2", trackId: "track-2", mid: "1")

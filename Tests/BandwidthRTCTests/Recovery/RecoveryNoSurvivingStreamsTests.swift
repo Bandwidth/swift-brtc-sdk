@@ -21,6 +21,9 @@ final class RecoveryNoSurvivingStreamsTests: XCTestCase {
         let h = RecoveryHarness()
         h.sig.holdRecoverSession = holdRecoverSession
         try await h.connect()
+        // The session's one onReady (scenario R-113); a later `ready` is dropped (scenario R-108)
+        h.sig.triggerEvent("ready", data: Data("{\"endpointId\":\"mock-endpoint\",\"deviceId\":\"mock-device\"}".utf8))
+        await waitFor("the session's onReady") { h.events.readyCount == 1 }
         let published = try await h.publish()
         h.startCall(streamId: "call-1", trackId: "track-1", mid: "0")
         h.startCall(streamId: "call-2", trackId: "track-2", mid: "1")
@@ -54,8 +57,8 @@ final class RecoveryNoSurvivingStreamsTests: XCTestCase {
 
         h.loseConnection()
         await waitFor("recoverSession sent") { h.sig.isRecoverSessionPending }
-        // A `ready` the server sends on this recovery connection does
-        // not reach the application
+        // The session already had its onReady: a `ready` the server sends on the recovery's
+        // connection does not reach the application again (scenario R-108)
         h.sig.triggerEvent("ready", data: Data("{\"endpointId\":\"mock-endpoint\",\"deviceId\":\"mock-device\"}".utf8))
         h.sig.releaseRecoverSession(with: .success(RecoveryHarness.recoveredResult()))
         await waitFor("held streams reported ended") { h.state == .connected && h.events.unavailable.count == 2 }
