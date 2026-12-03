@@ -117,7 +117,7 @@ final class MockSignalingClient: @unchecked Sendable, SignalingClientProtocol {
         lock.lock()
         answerSdpCalls.append((sdpAnswer: sdpAnswer, peerType: peerType))
         let error = shouldThrowOnAnswerSdp
-        let hook = onAnswerSdp
+        let hook = answerSdpHook
         lock.unlock()
         if let hook {
             await hook(peerType)
