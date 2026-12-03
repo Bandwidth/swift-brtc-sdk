@@ -364,8 +364,9 @@ final class BandwidthRTCTests: XCTestCase {
     }
 
     /// An offer after the app hung up is applied and answered (the gateway defers every later
-    /// offer until it is answered); the stream the app held when it hung up is not presented again.
-    func testSdpOfferAfterHangupIsAnsweredAndTheEndedStreamIsNotPresentedAgain() async throws {
+    /// offer until it is answered); a stream it still carries that the app holds (its
+    /// onStreamUnavailable not delivered yet) is not presented again.
+    func test_R110b_sdpOfferAfterHangupIsAnsweredAndAHeldStreamIsNotPresentedAgain() async throws {
         let sig = MockSignalingClient()
         sig.hangupResult = HangupResult(result: "bye")
         let pcManager = MockPeerConnectionManager()
@@ -382,7 +383,7 @@ final class BandwidthRTCTests: XCTestCase {
         XCTAssertEqual(presented.value, 1)
         _ = try await sut.hangupConnection(endpoint: "+15551234567", type: .phoneNumber)
 
-        // A late offer that still carries the ended call
+        // A late offer that still carries the call the app holds
         pcManager.onHandleSubscribeSdpOffer = { [weak pcManager] in
             pcManager?.onStreamAvailable?(call1, [.audio], nil)
         }
@@ -394,7 +395,7 @@ final class BandwidthRTCTests: XCTestCase {
 
         XCTAssertEqual(pcManager.handleSubscribeSdpOfferCallCount, 1, "the offer is applied")
         XCTAssertEqual(sig.answerSdpCalls.count, 1, "the offer is answered")
-        XCTAssertEqual(presented.value, 1, "the ended stream is not presented again")
+        XCTAssertEqual(presented.value, 1, "the held stream is not presented again")
     }
 
 

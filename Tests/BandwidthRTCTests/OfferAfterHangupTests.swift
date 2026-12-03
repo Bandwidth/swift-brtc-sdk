@@ -2,14 +2,13 @@ import XCTest
 import WebRTC
 @testable import BandwidthRTC
 
-/// Gateway offers after the application hung up a call.
+/// Gateway offers, with and without a hang-up by the application (catalogue rows R-110, R-118).
 ///
-/// Every gateway offer is applied and answered: while an offer is unanswered the gateway defers
-/// every later one, so an offer left unanswered would stall every later call on the connection.
-/// What the hang-up changes is presentation: a stream the application held when
-/// `hangupConnection()` returned is not presented again. Any other stream is presented as usual.
-/// A stream leaves that set once its `onStreamUnavailable` has been delivered, and the set is
-/// emptied when the session ends.
+/// One stateless rule: every gateway offer is applied and answered (while an offer is unanswered
+/// the gateway defers every later one), and every stream that is new to the SDK is shown. A stream
+/// the application still holds (shown, and its `onStreamUnavailable` not yet delivered) is not
+/// shown again. Nothing is remembered about hang-ups: `onStreamAvailable` can fire at any time,
+/// also right after `hangupConnection()`, and such a stream is another call.
 ///
 /// The mock peer manager stands in for applying an offer: what the real manager would report while
 /// applying it (a stream added or removed) is delivered from `onHandleSubscribeSdpOffer`.
@@ -150,66 +149,124 @@ final class OfferAfterHangupTests: XCTestCase {
 
     // MARK: - Tests
 
-    /// After the app hung up call 1, the offer that brings call 2 is applied and answered, and
-    /// call 2 is presented once with its own details.
-    func test_R110_offerForANewCallAfterHangupIsAppliedAnsweredAndPresented() async throws {
+    /// (a) In call 1, the app hung up and call 1's `onStreamUnavailable` was delivered; the offer
+    /// that brings call 2 is applied and answered, and call 2 is shown once with its own details.
+    func test_R110a_offerForANewCallAfterHangingUpTheLastIsShown() async throws {
         try await inCall1()
         _ = try await sut.hangupConnection(endpoint: "+15550000001", type: .phoneNumber)
+        try await gatewayOffer(revision: 2, [.removes("call-1")])
+        let ended = await eventually(timeout: 5) { self.seen.unavailable == ["call-1"] }
+        XCTAssertTrue(ended, "call 1's end reported")
 
-        try await gatewayOffer(revision: 2, [.adds("call-2", from: "+15550000002")])
+        try await gatewayOffer(revision: 3, [.adds("call-2", from: "+15550000002")])
 
-        let presented = await eventually(timeout: 5) { self.seen.available.contains("call-2") }
-        XCTAssertTrue(presented, "call 2 presented")
+        let shown = await eventually(timeout: 5) { self.seen.available.contains("call-2") }
+        XCTAssertTrue(shown, "call 2 shown")
         XCTAssertEqual(count(seen.available, "call-2"), 1)
         XCTAssertEqual(seen.from("call-2"), "+15550000002")
-        XCTAssertEqual(pcm.handleSubscribeSdpOfferCallCount, 2)
+        XCTAssertEqual(pcm.handleSubscribeSdpOfferCallCount, 3)
+        XCTAssertEqual(sig.answerSdpCalls.count, 3, "every offer answered")
     }
 
-    /// After the app hung up call 1, a late offer that still brings call 1's stream is applied
-    /// and answered, and call 1 is not presented again.
-    func test_R111_lateOfferStillCarryingOnlyTheEndedCallIsAnsweredAndNotPresentedAgain() async throws {
+    /// (b) The app hung up; before call 1's `onStreamUnavailable`, a late offer still carries
+    /// call 1 alone. It is applied and answered; call 1 is still held, so it is not shown again.
+    func test_R110b_lateOfferStillCarryingTheHeldStreamAloneDoesNotShowItAgain() async throws {
         try await inCall1()
         _ = try await sut.hangupConnection(endpoint: "+15550000001", type: .phoneNumber)
 
         try await gatewayOffer(revision: 2, [.adds("call-1", from: "+15550000001")])
 
-        let presentedAgain = await eventually(timeout: 0.3) { self.count(self.seen.available, "call-1") > 1 }
-        XCTAssertFalse(presentedAgain, "call 1 is not presented a second time")
+        let shownAgain = await eventually(timeout: 0.3) { self.count(self.seen.available, "call-1") > 1 }
+        XCTAssertFalse(shownAgain, "call 1 is held: no second onStreamAvailable")
         XCTAssertEqual(pcm.handleSubscribeSdpOfferCallCount, 2)
         XCTAssertEqual(sig.answerSdpCalls.count, 2)
+        XCTAssertEqual(seen.unavailable, [])
     }
 
-    /// As above, with the late offer also bringing a new call: the answer is sent, call 1 is not
-    /// presented again, and the new call is presented.
-    func test_R111_lateOfferCarryingTheEndedCallAndANewCallPresentsOnlyTheNewCall() async throws {
+    /// (b) As above, with the late offer also bringing a new call: call 1 is not shown again, the
+    /// new call is shown once with its details.
+    func test_R110b_lateOfferCarryingTheHeldStreamAndANewCallShowsOnlyTheNewCall() async throws {
         try await inCall1()
         _ = try await sut.hangupConnection(endpoint: "+15550000001", type: .phoneNumber)
 
         try await gatewayOffer(revision: 2, [.adds("call-1", from: "+15550000001"), .adds("call-2", from: "+15550000002")])
 
-        let presented = await eventually(timeout: 5) { self.seen.available.contains("call-2") }
-        XCTAssertTrue(presented, "the new call is presented")
-        XCTAssertEqual(count(seen.available, "call-1"), 1, "call 1 is not presented a second time")
+        let shown = await eventually(timeout: 5) { self.seen.available.contains("call-2") }
+        XCTAssertTrue(shown, "the new call is shown")
+        XCTAssertEqual(count(seen.available, "call-1"), 1, "call 1 is not shown a second time")
         XCTAssertEqual(count(seen.available, "call-2"), 1)
         XCTAssertEqual(seen.from("call-2"), "+15550000002")
         XCTAssertEqual(sig.answerSdpCalls.count, 2)
     }
 
-    /// The gateway's offer that removes call 1 after the hang-up is applied and answered, and
-    /// reports call 1's end exactly once. After that call 1's id is no longer held as ended: if
-    /// the gateway brings that id again, it is presented.
-    func testRemovalOfferAfterHangupIsAnsweredAndEndsTheCallOnce() async throws {
+    /// (b) The reason is that the app still holds the stream, not the hang-up: an offer that
+    /// carries a held stream again, with no hang-up at all, does not show it a second time.
+    func test_R110b_offerCarryingAHeldStreamWithoutAHangupDoesNotShowItAgain() async throws {
+        try await inCall1()
+
+        try await gatewayOffer(revision: 2, [.adds("call-1", from: "+15550000001")])
+
+        let shownAgain = await eventually(timeout: 0.3) { self.count(self.seen.available, "call-1") > 1 }
+        XCTAssertFalse(shownAgain, "a held stream is a duplicate: no second onStreamAvailable")
+        XCTAssertEqual(sig.answerSdpCalls.count, 2, "the offer is answered")
+    }
+
+    /// After the app's own hang-up, the gateway's offer that removes call 1 is applied and
+    /// answered, and call 1's `onStreamUnavailable` fires exactly once (not zero, not twice). The
+    /// offer that then brings call 2 shows it once.
+    func test_R128_removalOfferAfterTheAppsHangupEndsTheCallExactlyOnceThenCall2IsShown() async throws {
         try await inCall1()
         _ = try await sut.hangupConnection(endpoint: "+15550000001", type: .phoneNumber)
 
         try await gatewayOffer(revision: 2, [.removes("call-1")])
         let ended = await eventually(timeout: 5) { self.seen.unavailable == ["call-1"] }
-        XCTAssertTrue(ended, "call 1's end reported once")
+        XCTAssertTrue(ended, "onStreamUnavailable fires after the app's own hang-up")
+        let endedTwice = await eventually(timeout: 0.3) { self.seen.unavailable.count > 1 }
+        XCTAssertFalse(endedTwice, "exactly once")
+        XCTAssertEqual(sig.answerSdpCalls.count, 2, "the removal offer is answered")
+
+        try await gatewayOffer(revision: 3, [.adds("call-2", from: "+15550000002")])
+        let shown = await eventually(timeout: 5) { self.seen.available.contains("call-2") }
+        XCTAssertTrue(shown, "call 2 shown")
+        XCTAssertEqual(count(seen.available, "call-2"), 1)
+        XCTAssertEqual(seen.from("call-2"), "+15550000002")
+        XCTAssertEqual(seen.unavailable, ["call-1"])
+        XCTAssertEqual(sig.answerSdpCalls.count, 3)
+    }
+
+    /// (c) After call 1's `onStreamUnavailable`, an offer that brings the id call-1 again shows
+    /// it: the id is new to the SDK again.
+    func test_R110c_streamOfferedAgainAfterItsUnavailableIsShown() async throws {
+        try await inCall1()
+        _ = try await sut.hangupConnection(endpoint: "+15550000001", type: .phoneNumber)
+
+        try await gatewayOffer(revision: 2, [.removes("call-1")])
+        let ended = await eventually(timeout: 5) { self.seen.unavailable == ["call-1"] }
+        XCTAssertTrue(ended, "onStreamUnavailable fires after the app's own hang-up, once")
 
         try await gatewayOffer(revision: 3, [.adds("call-1", from: "+15550000001")])
-        let presented = await eventually(timeout: 5) { self.count(self.seen.available, "call-1") == 2 }
-        XCTAssertTrue(presented, "an id that has ended is presented if the gateway brings it again")
+        let shown = await eventually(timeout: 5) { self.count(self.seen.available, "call-1") == 2 }
+        XCTAssertTrue(shown, "the id is new to the SDK again and is shown")
         XCTAssertEqual(seen.unavailable, ["call-1"])
+        XCTAssertEqual(sig.answerSdpCalls.count, 3)
+    }
+
+    /// The app holds no call stream (say it asked for an outbound connection and nothing arrived
+    /// yet) and hangs up: nothing changes for the app, no callback and no error. A stream the
+    /// gateway offers then is another call: shown once with its details, not suppressed.
+    func test_R118_hangupWhileHoldingNoCallStreamChangesNothingAndTheNextStreamIsShown() async throws {
+        let result = try await sut.hangupConnection(endpoint: "+15550000009", type: .phoneNumber)
+        XCTAssertEqual(result.result, "bye", "returns as the gateway answers it")
+        XCTAssertEqual(seen.available, [])
+        XCTAssertEqual(seen.unavailable, [])
+
+        try await gatewayOffer(revision: 1, [.adds("call-9", from: "+15550000009")])
+
+        let shown = await eventually(timeout: 5) { self.seen.available == ["call-9"] }
+        XCTAssertTrue(shown, "the stream is another call and is shown")
+        XCTAssertEqual(seen.from("call-9"), "+15550000009")
+        XCTAssertEqual(seen.unavailable, [], "the earlier hang-up does not end it")
+        XCTAssertEqual(sig.answerSdpCalls.count, 1)
     }
 
     /// A call waiting for this device: the gateway sends its subscribe offer right after the SDK
@@ -263,42 +320,6 @@ final class OfferAfterHangupTests: XCTestCase {
         let presented = await eventually(timeout: 5) { seen.available == ["waiting-call"] }
         XCTAssertTrue(presented, "the waiting call is presented once")
         XCTAssertEqual(seen.from("waiting-call"), "+15550000009")
-    }
-
-    /// A hang-up that fails marks nothing as ended: a later offer that brings the stream presents
-    /// it as usual.
-    func testHangupThatFailsMarksNothingEnded() async throws {
-        try await inCall1()
-        sig.shouldThrowOnHangup = BandwidthRTCError.signalingError("hangup refused")
-        do {
-            _ = try await sut.hangupConnection(endpoint: "+15550000001", type: .phoneNumber)
-            XCTFail("the hang-up was expected to fail")
-        } catch {
-            // Expected
-        }
-
-        try await gatewayOffer(revision: 2, [.adds("call-1", from: "+15550000001")])
-
-        let presented = await eventually(timeout: 5) { self.count(self.seen.available, "call-1") == 2 }
-        XCTAssertTrue(presented, "nothing was marked ended, so the stream is presented")
-    }
-
-    /// The set of ended streams belongs to the session: after disconnect() and a new connect(),
-    /// a stream with an id the previous session ended is presented.
-    func testEndedStreamsAreForgottenWhenTheSessionEnds() async throws {
-        try await inCall1()
-        _ = try await sut.hangupConnection(endpoint: "+15550000001", type: .phoneNumber)
-        await sut.disconnect()
-        // disconnect() drops the session's signaling client and peer manager; the next session
-        // gets the same mocks again instead of real ones
-        sut.signaling = sig
-        sut.peerConnectionManager = pcm
-        try await sut.connect(authParams: RtcAuthParams(endpointToken: "offer-after-hangup"))
-
-        try await gatewayOffer(revision: 1, [.adds("call-1", from: "+15550000001")])
-
-        let presented = await eventually(timeout: 5) { self.count(self.seen.available, "call-1") == 2 }
-        XCTAssertTrue(presented, "a new session presents the id again")
     }
 }
 

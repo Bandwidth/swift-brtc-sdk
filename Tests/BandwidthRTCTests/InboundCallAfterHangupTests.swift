@@ -1,4 +1,5 @@
 import XCTest
+import AVFoundation
 import WebRTC
 @testable import BandwidthRTC
 
@@ -9,6 +10,10 @@ import WebRTC
 /// `PeerConnectionManager`, a plain peer from the same factory stands in for the gateway, and
 /// its offers reach the client as `sdpOffer` notifications through the mock signaling client.
 /// Applying a remote description is local, so these run the same way every time.
+///
+/// Also pins what a native dialer (CallKit, manual audio-session activation) relies on, with a
+/// real `MixingAudioDevice` under the real peer: a call stream arriving and a hang-up leave the
+/// audio session alone, and nothing plays before the session is activated.
 final class InboundCallAfterHangupTests: XCTestCase {
 
     /// The streams the application was given. Written on the main queue, read by the test.
@@ -35,11 +40,13 @@ final class InboundCallAfterHangupTests: XCTestCase {
     private var gateway: RTCPeerConnection!
     private var delivered: Delivered!
 
-    override func setUp() async throws {
-        try await super.setUp()
-        pcm = PeerConnectionManager(options: nil, audioDevice: nil)
+    /// The client on a real peer connection manager. With `device`, WebRTC drives that real
+    /// audio device and the client holds it; without, the client gets the mock.
+    private func build(device: MixingAudioDevice? = nil) throws {
+        pcm = PeerConnectionManager(options: nil, audioDevice: device)
         sig = MockSignalingClient()
-        sut = BandwidthRTCClient(signaling: sig, peerConnectionManager: pcm, audioDevice: MockMixingAudioDevice())
+        let audioDevice: any RTCAudioDevice = device ?? MockMixingAudioDevice()
+        sut = BandwidthRTCClient(signaling: sig, peerConnectionManager: pcm, audioDevice: audioDevice)
         let delivered = Delivered()
         self.delivered = delivered
         sut.onStreamAvailable = { stream in
@@ -140,8 +147,15 @@ final class InboundCallAfterHangupTests: XCTestCase {
 
     /// Connected, with inbound call 1 offered, answered and reported to the application.
     private func inCall1() async throws {
+        if sut == nil {
+            try build()
+        }
         try await sut.connect(authParams: RtcAuthParams(endpointToken: "inbound-after-hangup"))
+        try await offerCall1()
+    }
 
+    /// Inbound call 1 offered, answered and reported to the application.
+    private func offerCall1() async throws {
         addCall(streamId: "call-1", trackId: "call-1-track")
         try sendSubscribeOffer(try await gatewayOffer(), revision: 1, trackId: "call-1-track", from: "+15550000001")
         let reported = await eventually { self.delivered.stream("call-1") != nil && self.sig.answerSdpCalls.count == 1 }
@@ -179,5 +193,53 @@ final class InboundCallAfterHangupTests: XCTestCase {
         try await inCall1()
 
         try await assertCall2IsPresented()
+    }
+
+    // MARK: - Native dialers: manual audio-session activation
+
+    private func manualActivationDevice() -> MixingAudioDevice {
+        return MixingAudioDevice(audioOptions: AudioProcessingOptions(manualAudioSessionActivation: true))
+    }
+
+    /// With manual activation (CallKit owns the session), neither a call stream arriving nor the
+    /// app's hang-up touches the audio session: the device stays inactive, and the session's
+    /// category and mode are what they were once the session was set up.
+    func test_R127_streamArrivingAndHangupLeaveTheAudioSessionAloneWithManualActivation() async throws {
+        let device = manualActivationDevice()
+        try build(device: device)
+        try await sut.connect(authParams: RtcAuthParams(endpointToken: "native-dialer"))
+        // WebRTC sets the device up (its category) when the peer factory is built; the snapshot
+        // is taken once that has happened
+        _ = await eventually(timeout: 2) { device.isInitialized }
+        let session = AVAudioSession.sharedInstance()
+        let category = session.category
+        let mode = session.mode
+
+        try await offerCall1()
+        _ = try await sut.hangupConnection(endpoint: "+15550000001", type: .phoneNumber)
+
+        XCTAssertFalse(device.isSessionActive, "the SDK does not activate the session")
+        XCTAssertFalse(sut.isAudioSessionActive)
+        XCTAssertFalse(device.engine.isRunning)
+        XCTAssertEqual(session.category, category, "category unchanged across the stream and the hang-up")
+        XCTAssertEqual(session.mode, mode, "mode unchanged across the stream and the hang-up")
+        _ = device.terminateDevice()
+    }
+
+    /// With manual activation nothing plays until the session is activated: a call stream that
+    /// arrives while it is inactive does not start the audio engine. (That activation then starts
+    /// it is not run here: starting AVAudioEngine needs audio hardware the Simulator lacks; the
+    /// device-level gating is pinned in MixingAudioDeviceTests.)
+    func test_R127_streamArrivingWhileTheSessionIsInactiveDoesNotStartTheEngine() async throws {
+        let device = manualActivationDevice()
+        try build(device: device)
+        try await sut.connect(authParams: RtcAuthParams(endpointToken: "native-dialer"))
+
+        try await offerCall1()
+
+        XCTAssertNotNil(delivered.stream("call-1"), "the stream was shown")
+        XCTAssertFalse(device.isSessionActive)
+        XCTAssertFalse(device.engine.isRunning, "nothing plays before activation")
+        _ = device.terminateDevice()
     }
 }
