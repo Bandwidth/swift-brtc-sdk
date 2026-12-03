@@ -32,6 +32,10 @@ final class PeerConnectionManager: NSObject, @unchecked Sendable {
 
     private var publishedStreams: [String: RTCMediaStream] = [:]
     private var subscribedTrackMetadata: [String: TrackMetadata] = [:]
+    /// Stream id to the track id the subscribe offers named for it (`a=msid:<stream> <track>`).
+    /// A reported stream's details are found through this, not through the reported track's id:
+    /// on a reused media section the receiver keeps an earlier call's track id.
+    private var offeredTrackIds: [String: String] = [:]
     private(set) var subscribeSdpRevision: Int = 0
     /// SDP revision for gateway-initiated ICE restarts on the publishing connection. Tracked
     /// separately from `subscribeSdpRevision` since the two peer connections renegotiate
@@ -350,6 +354,7 @@ final class PeerConnectionManager: NSObject, @unchecked Sendable {
         if let metadata {
             subscribedTrackMetadata.merge(metadata) { _, new in new }
         }
+        offeredTrackIds.merge(Self.msidTrackIds(in: sdpOffer)) { _, new in new }
 
         // No SDP munging — pass raw SDP directly
         let offer = RTCSessionDescription(type: .offer, sdp: sdpOffer)
@@ -745,6 +750,7 @@ final class PeerConnectionManager: NSObject, @unchecked Sendable {
     private func closePeerConnections() {
         stopAudioStatsLogging()
         subscribedTrackMetadata.removeAll()
+        offeredTrackIds.removeAll()
 
         for dc in [publishHeartbeatDC, publishDiagnosticsDC, subscribeHeartbeatDC, subscribeDiagnosticsDC].compactMap({ $0 }) {
             log.debug("Closing data channel: \(dc.label)")
@@ -829,19 +835,38 @@ extension PeerConnectionManager: RTCPeerConnectionDelegate {
         var mediaTypes: [MediaType] = []
         if !stream.audioTracks.isEmpty { mediaTypes.append(.audio) }
 
-        // Look up track metadata by the first audio track's id (gateway adds exactly one audio track per call)
-        var trackMetadata: TrackMetadata?
-        if let firstAudioTrack = stream.audioTracks.first {
-            trackMetadata = subscribedTrackMetadata[firstAudioTrack.trackId]
-            // Consume the metadata once used
-            if trackMetadata != nil {
-                subscribedTrackMetadata.removeValue(forKey: firstAudioTrack.trackId)
-            }
-        }
+        // The call's details: listed under the stream id (the gateway's additive entry), or under
+        // the track id the offer named for this stream. Each entry is used once.
+        let trackMetadata = takeTrackMetadata(forStreamId: stream.streamId)
 
         DispatchQueue.main.async { [weak self] in
             self?.onStreamAvailable?(stream, mediaTypes, trackMetadata)
         }
+    }
+
+    /// The details for a reported stream, removed once found. Found under the stream id, then
+    /// under the track id the subscribe offer named for that stream; nil if neither is listed.
+    private func takeTrackMetadata(forStreamId streamId: String) -> TrackMetadata? {
+        let offeredTrackId = offeredTrackIds[streamId]
+        let byStream = subscribedTrackMetadata.removeValue(forKey: streamId)
+        var byTrack: TrackMetadata?
+        if let offeredTrackId {
+            byTrack = subscribedTrackMetadata.removeValue(forKey: offeredTrackId)
+        }
+        return byStream ?? byTrack
+    }
+
+    /// Stream id to track id from every `a=msid:<stream id> <track id>` line of an SDP.
+    static func msidTrackIds(in sdp: String) -> [String: String] {
+        var trackIds: [String: String] = [:]
+        for line in sdp.components(separatedBy: CharacterSet.newlines) where line.hasPrefix("a=msid:") {
+            let parts = line.dropFirst("a=msid:".count).split(separator: " ")
+            guard parts.count >= 2 else {
+                continue
+            }
+            trackIds[String(parts[0])] = String(parts[1])
+        }
+        return trackIds
     }
 
     func peerConnection(_ peerConnection: RTCPeerConnection, didRemove stream: RTCMediaStream) {
