@@ -236,6 +236,10 @@ final class OfferAfterHangupTests: XCTestCase {
         try await inCall1()
         _ = try await sut.hangupConnection(endpoint: "+15550000001", type: .phoneNumber)
         await sut.disconnect()
+        // disconnect() drops the session's signaling client and peer manager; the next session
+        // gets the same mocks again instead of real ones
+        sut.signaling = sig
+        sut.peerConnectionManager = pcm
         try await sut.connect(authParams: RtcAuthParams(endpointToken: "offer-after-hangup"))
 
         try await gatewayOffer(revision: 1, [.adds("call-1", from: "+15550000001")])
