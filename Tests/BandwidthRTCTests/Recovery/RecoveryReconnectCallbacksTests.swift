@@ -492,6 +492,41 @@ final class RecoveryReconnectCallbacksTests: XCTestCase {
         XCTAssertEqual(h.appCallbacks(since: lossIndex), ["reconnecting", "SR:call-1", "reconnected"])
     }
 
+    /// (d) disconnect() started in a Task from inside onStreamRecovered, which returns at once
+    /// (R-78). The Task runs disconnect() later, so the batch's next callbacks may come first;
+    /// once disconnect() has returned, nothing more is delivered.
+    func test_R123d_R78_disconnectStartedInATaskFromTheBatchDeliversNothingAfterItReturns() async throws {
+        let h = try await harness()
+        h.startCall(streamId: "call-1", trackId: "track-1", mid: "0")
+        h.gatewayRestores([
+            RestoredStream(streamId: "call-1", trackId: "track-1-recovered", mid: "0"),
+            RestoredStream(streamId: "call-9", trackId: "track-9", mid: "1"),
+        ])
+        let sut = h.sut
+        let events = h.events
+        let returnedAt = LockedBox<Int?>(nil)
+        sut.onStreamRecovered = { event in
+            events.streamRecovered(event)
+            Task {
+                await sut.disconnect()
+                returnedAt.value = events.timeline.count
+            }
+        }
+
+        let lossIndex = h.events.timeline.count
+        h.loseConnection()
+        await waitFor("disconnect() returned") { returnedAt.value != nil && h.state == .idle }
+        let mark = try XCTUnwrap(returnedAt.value)
+        let more = await eventually(timeout: 0.5) { !h.appCallbacks(since: mark).isEmpty }
+
+        XCTAssertFalse(more, "nothing after disconnect() has returned")
+        let seen = h.appCallbacks(since: lossIndex)
+        XCTAssertEqual(Array(seen.prefix(2)), ["reconnecting", "SR:call-1"])
+        // Which of the batch's later callbacks came before disconnect() ran depends on timing;
+        // printed so the run shows it
+        print("R-78 disconnect() in a Task from onStreamRecovered: callbacks \(seen)")
+    }
+
     // MARK: - R-124: the batch, then onReconnected, then the held announcements
 
     /// Attempt 1 of the recovery rebuilds and brings back call-1 and a new stream, call-9, then
@@ -715,6 +750,46 @@ final class RecoveryReconnectCallbacksTests: XCTestCase {
         XCTAssertFalse(h.sut.callStreams.contains("call-2"))
         await waitFor("onReconnected") { h.reconnectedCount == 1 }
         XCTAssertEqual(h.appCallbacks(since: lossIndex), ["reconnecting", "SR:call-1", "reconnected"])
+    }
+
+    /// The recovery's own offer brings call-1 back, and the gateway's next offer, applied before
+    /// the recovery completes, removes call-1 (it ended during the outage) and adds call-2 (offered
+    /// during the outage). call-1 gets onStreamUnavailable, not onStreamRecovered, and call-2 is
+    /// announced after onReconnected with its details (R-124, R-24).
+    func test_R124_R24_callBroughtBackThenRemovedBeforeTheRecoveryCompletesIsReportedEnded() async throws {
+        let h = try await harness()
+        h.startCall(streamId: "call-1", trackId: "track-1", mid: "0")
+        h.gatewayRestores([RestoredStream(streamId: "call-1", trackId: "track-1-recovered", mid: "0")])
+        h.pcm.holdSubscribeIce = true
+        let pcm = h.pcm
+        let call2Details = TrackMetadata(from: "+15550000002", fromType: "phoneNumber", autoAccepted: true, tags: "call-2")
+        pcm.onHandleSubscribeSdpOffer = { [weak pcm] in
+            // What the subscribe peer reports for that offer, on the main queue
+            DispatchQueue.main.async {
+                pcm?.onStreamUnavailable?("call-1")
+            }
+            pcm?.deliverRemoteStream(streamId: "call-2", trackId: "track-2", metadata: call2Details)
+        }
+
+        let lossIndex = h.events.timeline.count
+        h.loseConnection()
+        await waitFor("rebuild waiting for the new peers") { h.pcm.isSubscribeIcePending }
+        await waitFor("call-1 brought back by the recovery's offer") {
+            h.sut.callStreams.heldTrackIds()["call-1"] == "track-1-recovered"
+        }
+        try gatewaySubscribeOffer(h, revision: 2)
+        await waitFor("the gateway's offer applied") { h.pcm.handleSubscribeSdpOfferCallCount == 1 }
+        h.pcm.releaseSubscribeIce()
+        await waitFor("session back") {
+            h.state == .connected && h.reconnectedCount == 1 && h.events.available.contains(where: { $0.streamId == "call-2" })
+        }
+
+        XCTAssertEqual(h.appCallbacks(since: lossIndex), ["reconnecting", "SU:call-1", "reconnected", "SA:call-2"])
+        XCTAssertEqual(h.events.recovered.count, 0, "no onStreamRecovered for a call that ended")
+        XCTAssertFalse(h.sut.callStreams.contains("call-1"), "call-1 is no longer held")
+        let call2 = h.events.available.last(where: { $0.streamId == "call-2" })
+        XCTAssertEqual(call2?.from, call2Details.from)
+        XCTAssertEqual(call2?.autoAccepted, true)
     }
 
     // MARK: - R-125: a further loss, before or after the recovery completes
