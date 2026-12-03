@@ -2,19 +2,8 @@ import AVFoundation
 import Foundation
 import WebRTC
 
-/// Maximum number of reconnect attempts after an unexpected websocket close.
-private let maxReconnectAttempts = 6
-
-/// Upper bound on the exponential backoff between reconnect attempts, in seconds.
-private let maxReconnectDelay: TimeInterval = 16
-
-/// Fraction of the current backoff added as random jitter, to spread out clients that were all
-/// disconnected by the same event.
-private let jitterFraction: Double = 0.5
-
-/// Classify a rejected-handshake HTTP status into the error it represents. 403 (invalid token)
-/// and 409 (the gateway still has this endpoint marked connected) will recur on every retry, so
-/// reconnecting into either is pointless - nil for any other status, including none at all.
+/// Classify a rejected-handshake HTTP status into the error it represents: 403 (invalid token)
+/// and 409 (another device holds the endpoint). nil for any other status, including none at all.
 private func classifyFatalHandshake(_ statusCode: Int?) -> BandwidthRTCError? {
     switch statusCode {
     case 403: return .invalidToken
@@ -23,115 +12,94 @@ private func classifyFatalHandshake(_ statusCode: Int?) -> BandwidthRTCError? {
     }
 }
 
-/// WebSocket close codes that mean "reconnect this same session" - mirrors the JS SDK's default
-/// (only 1001, Going Away). Every other code - 1000 (endpoint gone), 4409 (superseded by a newer
-/// connection from this device), 1011 (internal error), one this SDK doesn't recognize, or none
-/// at all (e.g. a network drop that never delivered a close frame) - tears the session down
-/// instead of retrying it.
-private let retryableCloseCodes: Set<Int> = [1001]
+/// The HTTP status of the most recent refused WebSocket upgrade, read when a recovery that ran
+/// out of time says why. Written from the WebSocket close event, read from the recovery loop.
+private final class LastCloseStatus: @unchecked Sendable {
+    private let lock = NSLock()
+    private var statusCode: Int?
 
-/// Owns the reconnect loop's lifecycle: whether one is running, whether the application asked
-/// to disconnect, and the last close's HTTP status. Guarded by a lock rather than left as plain
-/// vars on `BandwidthRTCClient` because this is the one state that is genuinely touched from
-/// two different, uncoordinated contexts - the WebSocket "close" event, which runs on whatever
-/// executor `SignalingClient`'s receive loop happens to be suspended on, and the application's
-/// `connect()`/`disconnect()` calls, which run on whatever the application calls them from.
-/// `@unchecked Sendable` on the outer class means the compiler will not catch a race here on
-/// its own.
-private final class ReconnectState: @unchecked Sendable {
+    func set(_ code: Int?) {
+        lock.lock()
+        statusCode = code
+        lock.unlock()
+    }
+
+    func get() -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        return statusCode
+    }
+}
+
+/// The running recovery task, so a new connect() can wait for it to stop.
+private final class RecoveryTaskSlot: @unchecked Sendable {
     private let lock = NSLock()
     private var task: Task<Void, Never>?
-    private var intentional = false
-    private var lastCloseStatusCode: Int?
-    private var lastCloseCode: Int?
-    /// Set when the socket drops again while an attempt is already in flight, so that attempt
-    /// notices - right before it would otherwise report success - that the session it just
-    /// re-established is already gone, instead of silently treating a dead session as healthy.
-    private var againRequested = false
-    /// Bumped on every `beginIfIdle` that actually starts a task, so a `finish()` from a task
-    /// that raced its own spawning thread and completed before `stop()` + a fresh `beginIfIdle`
-    /// reassigned `task` cannot nil out that newer task instead of its own, now-stale, slot.
-    private var generation = 0
+    /// The lifecycle generation the task was started for.
+    private var generation: Int?
 
-    func setIntentional(_ value: Bool) {
-        lock.lock(); defer { lock.unlock() }
-        intentional = value
-    }
-
-    func isIntentional() -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        return intentional
-    }
-
-    func setLastCloseStatusCode(_ code: Int?) {
-        lock.lock(); defer { lock.unlock() }
-        lastCloseStatusCode = code
-    }
-
-    func getLastCloseStatusCode() -> Int? {
-        lock.lock(); defer { lock.unlock() }
-        return lastCloseStatusCode
-    }
-
-    func setLastCloseCode(_ code: Int?) {
-        lock.lock(); defer { lock.unlock() }
-        lastCloseCode = code
-    }
-
-    func getLastCloseCode() -> Int? {
-        lock.lock(); defer { lock.unlock() }
-        return lastCloseCode
-    }
-
-    /// Called from the close handler. Starts `work` as the reconnect loop unless one is
-    /// already running, in which case this close is folded into it via `againRequested`
-    /// instead of racing a second, competing attempt against the first.
-    func beginIfIdle(_ work: @escaping () async -> Void) {
-        lock.lock(); defer { lock.unlock() }
-        guard !intentional else { return }
-        guard task == nil else {
-            againRequested = true
-            return
-        }
-        // Task {} only schedules the closure onto the cooperative pool - it never runs
-        // inline - so creating and assigning `task` while still holding the lock cannot
-        // deadlock against `finish()`, which will simply block until this unlocks.
-        generation &+= 1
-        let gen = generation
-        task = Task { [weak self] in
-            await work()
-            self?.finish(gen)
-        }
-    }
-
-    /// Checked by the loop right before it would report success, and at the start of each
-    /// attempt so a close from an earlier, already-retried attempt cannot masquerade as one
-    /// that happened after the current attempt's success. Consumes the flag either way.
-    func consumeAgainRequested() -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        defer { againRequested = false }
-        return againRequested
-    }
-
-    private func finish(_ gen: Int) {
-        lock.lock(); defer { lock.unlock() }
-        guard gen == generation else { return }
-        task = nil
-    }
-
-    /// Cancel any running reconnect loop and wait for it to fully stop before returning. Task
-    /// cancellation is cooperative - `establishSession()`'s awaits do not observe it on their
-    /// own - so merely requesting cancellation is not enough; the caller needs the old loop
-    /// provably gone before it can safely take over the session itself.
-    func stop() async {
+    func set(_ newTask: Task<Void, Never>?, generation newGeneration: Int? = nil) {
         lock.lock()
+        task = newTask
+        generation = newGeneration
+        lock.unlock()
+    }
+
+    func take() -> Task<Void, Never>? {
+        lock.lock()
+        defer { lock.unlock() }
         let current = task
         task = nil
-        lock.unlock()
-        guard let current else { return }
-        current.cancel()
-        await current.value
+        generation = nil
+        return current
     }
+
+    /// Empties the slot if it still holds the task started for `gen` (and not a newer one).
+    func clear(ifGeneration gen: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        if generation == gen {
+            task = nil
+            generation = nil
+        }
+    }
+}
+
+/// Set once when the recovery window abandons an attempt whose socket never opened.
+private final class AbandonFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    func set() {
+        lock.lock()
+        value = true
+        lock.unlock()
+    }
+
+    var isSet: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
+/// How one recovery attempt ended.
+private enum RecoveryAttemptOutcome {
+    /// `recoverSession` succeeded and both new peers are connected.
+    case recovered
+    /// The gateway refused the recovery (`recovered: false`, or an error reply other than
+    /// method-not-found); another attempt follows inside the window (see `retriesAfter`).
+    case cannotRecover
+    /// The attempt failed (refused, socket dropped, rebuild failed); another may follow.
+    case failed
+    /// The attempt's socket had not opened when the recovery window ended.
+    case abandoned
+    /// `recoverSession` answered `recovered: true` after the application's disconnect(): only the
+    /// leave is owed, and it is sent on this socket.
+    case leaveOwed
+    /// Method-not-found after the application's disconnect(): the connection holds no session,
+    /// so it was closed with no setup and no leave.
+    case closedWithoutSession
 }
 
 /// Main entry point for the Bandwidth BRTC SDK.
@@ -151,27 +119,64 @@ public final class BandwidthRTCClient: @unchecked Sendable {
 
     // MARK: - Public Callbacks
 
-    /// Called when a new remote stream becomes available.
+    /// Called once per remote call stream, with a stream the SDK owns for the life of that call.
+    /// The same stream (equal value, same `mediaStream` object) stays valid across a recovered
+    /// connection; a stream that survives a recovery gets `onStreamRecovered`, never a second
+    /// `onStreamAvailable`. A stream that becomes new while the session is recovering is
+    /// announced once the recovery has completed, after `onReconnected`, and not at all if it
+    /// ends first or the recovery fails. It can fire at any time, including just after
+    /// `hangupConnection()`: present or hang up every stream.
     public var onStreamAvailable: (@Sendable (RtcStream) -> Void)?
 
-    /// Called when a remote stream is removed.
+    /// Called when a remote call stream has ended, with its stream id. Exactly once per stream.
     public var onStreamUnavailable: (@Sendable (String) -> Void)?
 
-    /// Called when the BRTC platform signals readiness.
+    /// Called once per surviving call stream after a lost connection was recovered, once the new
+    /// remote audio is attached to the stream the application already holds. Nothing for the
+    /// application to do; audio resumes through the same stream.
+    public var onStreamRecovered: (@Sendable (StreamRecoveredEvent) -> Void)?
+
+    /// Called once per session, when the gateway reports the session ready (its `ready`
+    /// notification). Not called again for a second `ready` on the same session, nor for a
+    /// recovered session, which is the same session as before.
     public var onReady: (@Sendable (ReadyMetadata) -> Void)?
 
-    /// Called when the remote side disconnects (subscribe ICE disconnected/failed).
+    /// Called once when a lost connection starts a recovery: the SDK is reconnecting the session
+    /// with the same device id, for up to `RtcOptions.recoveryWindow`. Not called again for the
+    /// later attempts of that recovery, nor for a loss before the recovery has completed; exactly
+    /// one `onReconnected` (the session is back) or one terminal `onDisconnected` follows. While
+    /// recovering, an action such as `hangupConnection()` or `publish()` fails at once with
+    /// `notConnected`. Never called after `disconnect()`.
+    /// Called on one of the SDK's recovery tasks, a background task, never on the main queue.
+    public var onReconnecting: (@Sendable () -> Void)?
+
+    /// Called once when a recovery has completed and the session is back: after the
+    /// `onStreamUnavailable` / `onStreamRecovered` calls for the call streams held at the loss,
+    /// and before the `onStreamAvailable` of any call offered while the session was recovering.
+    /// Also called when no stream survived the outage, and when the gateway did not know recovery
+    /// and the session was set up again on the same connection. Not called for a recovery that
+    /// fails (that ends with `onDisconnected`), nor after `disconnect()`.
+    /// Called on one of the SDK's recovery tasks, like the `onStreamRecovered` calls before it: a
+    /// background task, never on the main queue.
+    public var onReconnected: (@Sendable () -> Void)?
+
+    /// Never called. It used to fire on a subscribe ICE disconnect, which is usually transient
+    /// and is not a hang-up. A lost connection is recovered by the SDK and reported through
+    /// `onReconnecting` / `onReconnected`; a call that ended is reported through
+    /// `onStreamUnavailable`.
+    @available(*, deprecated, message: "Never called. Use onReconnecting and onReconnected for a lost connection, and onStreamUnavailable for a call that ended.")
     public var onRemoteDisconnected: (@Sendable () -> Void)?
 
     /// Called when the session needs the application's attention because the SDK could not
-    /// repair it by itself. A WebSocket close from anything other than `disconnect()` is not
-    /// reported here on its own - the SDK reconnects with backoff and restores published
-    /// streams first. This fires only for the outcomes that reconnect cannot paper over:
-    /// - `.invalidToken` (HTTP 403) or `.endpointOccupied` (HTTP 409): the gateway refused the
-    ///   handshake for a reason that will keep recurring, so no attempt was retried.
-    ///   `isConnected` is false.
-    /// - `.reconnectFailed`: every retry attempt failed. `isConnected` is false.
-    /// - `.publishFailed`: the socket came back but previously published streams could not be
+    /// repair it by itself. A lost connection is not reported here on its own: the SDK recovers
+    /// the session, reconnecting with the same device id for `RtcOptions.recoveryWindow` (60 s by
+    /// default). This fires for:
+    /// - `.reconnectFailed(cause)`: the recovery window ended without a recovery (the cause names
+    ///   an HTTP 403 or 409 refusal when there was one). The session has ended; `isConnected` is
+    ///   false. Every call stream got `onStreamUnavailable` first.
+    /// - `.nonRetryableClose(code)`: the gateway closed with a code reserved for "do not retry"
+    ///   (4401, 4409). The session has ended; every call stream got `onStreamUnavailable` first.
+    /// - `.publishFailed`: the session came back but previously published streams could not be
     ///   restored. `isConnected` is still true; call `publish()` again.
     public var onDisconnected: (@Sendable (BandwidthRTCError) -> Void)?
 
@@ -188,7 +193,22 @@ public final class BandwidthRTCClient: @unchecked Sendable {
 
     // MARK: - Internal Components
 
+    /// Identifies this SDK instance to the gateway, which derives the device identity from it.
+    /// Generated with the instance and never changed: the application's own connects and every
+    /// recovery connect use the same id. Each session builds a new SignalingClient (the previous
+    /// one is dropped when its session is torn down), so the id lives here rather than in the
+    /// signaling client.
+    /// Internal (not public) so unit tests can read it.
+    let uniqueId = UUID().uuidString
+
     var signaling: (any SignalingClientProtocol)?
+    /// Test seam: lets unit tests capture the gateway URL (and so the `uniqueId` query param) that
+    /// the real `SignalingClient` builds, without opening a network connection. `nil` in production,
+    /// which keeps `SignalingClient`'s own default URLSession-backed factory.
+    var webSocketFactory: ((URL) -> (any WebSocketProtocol, URLSession?))?
+    /// Test seam: runs on the recovery task in completeRecovery just before the one step that
+    /// decides whether the application has left or the session is marked back. nil in production.
+    var beforeSessionMarkedBack: (() -> Void)?
     var peerConnectionManager: (any PeerConnectionManagerProtocol)?
     private var options: RtcOptions?
     private var authParams: RtcAuthParams?
@@ -198,15 +218,44 @@ public final class BandwidthRTCClient: @unchecked Sendable {
 
     // MARK: - State
 
+    /// True while the session is established. False from a lost connection until the recovery
+    /// completes: it reads true again just before that recovery's `onStreamUnavailable` /
+    /// `onStreamRecovered` calls and `onReconnected`, so an action made inside them is sent.
     private(set) public var isConnected = false
     /// True while an outbound or inbound call is active.
     /// Guards against processing stale SDP offers after hangup.
     private(set) var hasActiveCall = false
+    /// Set when disconnect() during a recovery released the audio device while the peer
+    /// connection manager built on it stays for the background attempts. A connect() before those
+    /// attempts finish then builds a new manager (and device) instead of reusing that one.
+    private var audioDeviceReleasedForLeave = false
 
-    /// Owns whether a reconnect is running, whether the application asked to disconnect, and
-    /// the last close's HTTP status. See `ReconnectState` for why this needs real
-    /// synchronization rather than plain vars.
-    private let reconnectState = ReconnectState()
+    /// The connection lifecycle: connected, recovering, or no session. Every lost connection goes through `connectionLost(_:)`, which asks
+    /// it what to do.
+    let lifecycle = ConnectionLifecycle()
+
+    /// Sole owner of the remote call streams handed to the application; see `CallStreamRegistry`.
+    let callStreams = CallStreamRegistry()
+
+    /// Reports a lost connection when the gateway's data-channel heartbeat stops.
+    private let heartbeatWatchdog = HeartbeatWatchdog()
+
+    private let lastCloseStatus = LastCloseStatus()
+    private let recoveryTask = RecoveryTaskSlot()
+
+    /// Gateway offers waiting or being applied; a recovery completes only once there are none.
+    private let gatewayOffers = GatewayOfferTracker()
+
+    /// Wall clock for the recovery window, pause and heartbeat timeout. A seam for tests.
+    var recoveryClock: RecoveryClock = SystemRecoveryClock()
+
+    /// Reports OS network changes. A no-op for clients built by the internal test init.
+    var networkMonitor: NetworkPathMonitoring = SystemNetworkPathMonitor()
+
+    /// Remote track id to subscribe mid, collected from the peers before each reset, so a
+    /// recovery can present `{streamId, mid}` for every call stream it holds.
+    private let knownMidsLock = NSLock()
+    private var knownMids: [String: String] = [:]
 
     /// Serializes everything that touches the publishing peer connection's transceivers and
     /// negotiation state: `publish()`'s attach+negotiate, `unpublish()`'s track removal and
@@ -214,9 +263,6 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// the publish side. Without this, e.g. an unpublish racing a publish could renegotiate
     /// before the new track is attached, or remove a transceiver mid-offer.
     private let publishLock = AsyncMutex()
-
-    /// First backoff delay, in seconds. Overridable so tests do not have to wait a real second.
-    var reconnectBaseDelay: TimeInterval = 1
 
     /// How often the call stats snapshot is written to the debug log while connected. Overridable
     /// so tests do not have to wait five minutes.
@@ -306,6 +352,8 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         Logger.shared.level = logLevel
         self.signaling = signaling
         self.peerConnectionManager = peerConnectionManager
+        // Tests must not react to the build machine's real network changes
+        self.networkMonitor = NoopNetworkPathMonitor()
         if let audioDevice = audioDevice {
             self.mixingDevice = audioDevice as? MixingAudioDevice
         }
@@ -313,51 +361,90 @@ public final class BandwidthRTCClient: @unchecked Sendable {
 
     // MARK: - Connection
 
-    /// Connect to the BRTC platform using a JWT endpoint token.
+    /// Connect to the BRTC platform using a JWT endpoint token. Called while the SDK is
+    /// recovering a lost connection, it starts nothing new and returns (or throws) with the
+    /// outcome of that recovery.
     public func connect(authParams: RtcAuthParams, options: RtcOptions? = nil) async throws {
         guard !isConnected else { throw BandwidthRTCError.alreadyConnected }
-        // An application-driven connect() always wins over a stale internal retry - wait for
-        // any in-flight reconnect to fully stop before this one starts building its own
-        // session, so the two can never run establishSession() concurrently against the same
-        // peer connection manager.
-        await reconnectState.stop()
+        // While a recovery is running, connect() starts nothing new: it settles with that outcome, returning once the session is back and
+        // throwing if the session ends. The recovery, its window and its attempt count are left
+        // as they are.
+        // After the application's disconnect() it starts a new session instead: the background
+        // attempts that only owed a leave stop at once, and nothing of the old session is sent
+        // or reported
+        let leaveOwed = lifecycle.isRecovering && lifecycle.isLeaveRequested
+        if lifecycle.isRecoveryUnderWay && !leaveOwed {
+            Logger.shared.info("connect() called during recovery - waiting for its outcome")
+            try await lifecycle.waitForRecoveryOutcome()
+            return
+        }
+        lifecycle.beginConnect()
+        await stopRecoveryTask()
+        if leaveOwed {
+            Logger.shared.info("connect() after disconnect() during a recovery - a new session; no leave for the old one")
+            endAllCallStreams(reportUnavailable: false)
+            knownMidsLock.lock()
+            knownMids.removeAll()
+            knownMidsLock.unlock()
+            if audioDeviceReleasedForLeave {
+                // disconnect() released the audio device the previous peers were built on: the
+                // new session builds a new peer connection manager with a new device
+                peerConnectionManager?.cleanup()
+                peerConnectionManager = nil
+                audioDeviceReleasedForLeave = false
+            }
+        }
 
         self.options = options
         self.authParams = authParams
-        reconnectState.setIntentional(false)
-        reconnectState.setLastCloseStatusCode(nil)
-        reconnectState.setLastCloseCode(nil)
+        lastCloseStatus.set(nil)
 
-        try await establishSession()
+        do {
+            try await establishSession()
+        } catch {
+            lifecycle.connectFailed()
+            throw error
+        }
+        lifecycle.connectSucceeded()
+        networkMonitor.start { [weak self] event in
+            self?.handleNetworkEvent(event)
+        }
     }
 
     /// Open the websocket, (re)build the peer connections, and complete the initial SDP handshake.
-    /// Used by both `connect()` and the reconnect loop.
+    /// Used by the application's `connect()`.
     private func establishSession() async throws {
         guard let authParams else { throw BandwidthRTCError.notConnected }
 
-        // Use injected signaling or create new
-        let sig: any SignalingClientProtocol
-        if let injected = self.signaling {
-            sig = injected
-        } else {
-            let newSig = SignalingClient()
-            self.signaling = newSig
-            sig = newSig
-        }
+        let sig = signalingClient()
 
         do {
             try await negotiateSession(sig: sig, authParams: authParams)
         } catch {
             // sig.connect() flips SignalingClient's own isConnected before any RPC exchange
             // happens, so a failure anywhere after that point would otherwise leave it
-            // internally marked connected - poisoning every later attempt, whether a fresh
-            // connect() or the next iteration of the reconnect loop, with an instant
-            // alreadyConnected instead of a real retry. Disconnect it so the same instance
-            // (real, or the injected mock in tests) is clean for whatever tries next.
+            // internally marked connected - poisoning every later attempt, whether another
+            // connect() or a recovery, with an instant alreadyConnected instead of a real retry.
+            // Disconnect it so the same instance (real, or the injected mock in tests) is clean
+            // for whatever tries next.
             await sig.disconnect()
             throw error
         }
+    }
+
+    /// The injected signaling client, or a new one carrying this instance's `uniqueId`.
+    private func signalingClient() -> any SignalingClientProtocol {
+        if let existing = self.signaling {
+            return existing
+        }
+        let newSig: SignalingClient
+        if let webSocketFactory = self.webSocketFactory {
+            newSig = SignalingClient(webSocketFactory: webSocketFactory, uniqueId: uniqueId)
+        } else {
+            newSig = SignalingClient(uniqueId: uniqueId)
+        }
+        self.signaling = newSig
+        return newSig
     }
 
     private func negotiateSession(sig: any SignalingClientProtocol, authParams: RtcAuthParams) async throws {
@@ -365,43 +452,14 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         await registerEventHandlers(on: sig)
 
         // Connect WebSocket
-        try await sig.connect(authParams: authParams, options: options)
+        try await sig.connect(authParams: authParams, options: options, recoverAttempt: nil)
 
         // A reconnect is about to close the previous session's peer connections
         await endCallStatsTrace(reason: "reconnect")
         // The old call streams never fire onStreamUnavailable once their peer connections close
         await endInCallStatsTrace(reason: "reconnect")
         let pcMgr = try preparePeerConnectionManager()
-
-        // Wire up peer connection callbacks
-        pcMgr.onStreamAvailable = { [weak self] stream, mediaTypes, trackMetadata in
-            let rtcStream = RtcStream(
-                mediaStream: stream,
-                mediaTypes: mediaTypes,
-                from: trackMetadata?.from,
-                fromType: trackMetadata?.fromType,
-                autoAccepted: trackMetadata?.autoAccepted,
-                tags: trackMetadata?.tags
-            )
-            self?.callStreamAvailable(stream.streamId)
-            // Always fire raw callback for backward compatibility
-            self?.onStreamAvailable?(rtcStream)
-        }
-        pcMgr.onStreamUnavailable = { [weak self] streamId in
-            self?.callStreamUnavailable(streamId)
-            self?.onStreamUnavailable?(streamId)
-        }
-        pcMgr.onDtmfSent = { [weak self] event in
-            self?.onDtmfSent?(event)
-        }
-        pcMgr.onSubscribingIceConnectionStateChange = { [weak self] state in
-            Logger.shared.info("Subscribe ICE state changed: \(state.rawValue)")
-            if state == .disconnected || state == .failed {
-                Logger.shared.info("Subscribe ICE disconnected/failed — remote side likely hung up, clearing active call")
-                self?.hasActiveCall = false
-                self?.onRemoteDisconnected?()
-            }
-        }
+        wirePeerCallbacks(pcMgr)
 
         // Send setMediaPreferences to initiate the signaling flow.
         // The server responds with endpointId, deviceId, publishSdpOffer, and subscribeSdpOffer.
@@ -411,30 +469,70 @@ public final class BandwidthRTCClient: @unchecked Sendable {
 
         // Answer BOTH initial SDP offers immediately (no tracks).
         // This establishes both peer connections, ICE, DTLS, and data channels right away.
-        if let publishOffer = mediaResult.publishSdpOffer?.sdpOffer {
-            Logger.shared.debug("Answering initial publish SDP offer (no tracks)...")
-            let publishAnswer = try await pcMgr.answerInitialOffer(sdpOffer: publishOffer, pcType: .publish)
-            try await sig.answerSdp(sdpAnswer: publishAnswer, peerType: "publish")
-            Logger.shared.debug("Initial publish SDP answer sent")
-        }
-
-        if let subscribeOffer = mediaResult.subscribeSdpOffer?.sdpOffer {
-            Logger.shared.debug("Answering initial subscribe SDP offer...")
-            let subscribeAnswer = try await pcMgr.answerInitialOffer(sdpOffer: subscribeOffer, pcType: .subscribe)
-            try await sig.answerSdp(sdpAnswer: subscribeAnswer, peerType: "subscribe")
-            Logger.shared.debug("Initial subscribe SDP answer sent")
-        }
+        try await answerInitialOffers(
+            publishOffer: mediaResult.publishSdpOffer,
+            subscribeOffer: mediaResult.subscribeSdpOffer,
+            pcMgr: pcMgr,
+            sig: sig
+        )
 
         isConnected = true
         hasActiveCall = true
         Logger.shared.info("Connected to BRTC (endpoint=\(mediaResult.endpointId ?? "unknown"))")
         startCallStatsTrace()
+        // onReady is called for the gateway's `ready` notification, not here
+    }
 
-        let readyMetadata = ReadyMetadata(
-            endpointId: mediaResult.endpointId,
-            deviceId: mediaResult.deviceId
-        )
-        onReady?(readyMetadata)
+    /// Answers the offers of a setMediaPreferences or recoverSession answer. The subscribe offer's
+    /// caller details (trackMetadata, streamMetadata) go to the subscribing peer with it, so a call
+    /// it carries is reported with them.
+    private func answerInitialOffers(
+        publishOffer: SdpOffer?,
+        subscribeOffer: SdpOffer?,
+        pcMgr: any PeerConnectionManagerProtocol,
+        sig: any SignalingClientProtocol
+    ) async throws {
+        if let publishOffer {
+            Logger.shared.debug("Answering initial publish SDP offer (no tracks)...")
+            let publishAnswer = try await pcMgr.answerInitialOffer(sdpOffer: publishOffer.sdpOffer, pcType: .publish, metadata: nil, streamMetadata: nil)
+            try await sig.answerSdp(sdpAnswer: publishAnswer, peerType: "publish")
+            Logger.shared.debug("Initial publish SDP answer sent")
+        }
+
+        if let subscribeOffer {
+            Logger.shared.debug("Answering initial subscribe SDP offer...")
+            let subscribeAnswer = try await pcMgr.answerInitialOffer(
+                sdpOffer: subscribeOffer.sdpOffer,
+                pcType: .subscribe,
+                metadata: subscribeOffer.trackMetadata,
+                streamMetadata: subscribeOffer.streamMetadata
+            )
+            try await sig.answerSdp(sdpAnswer: subscribeAnswer, peerType: "subscribe")
+            Logger.shared.debug("Initial subscribe SDP answer sent")
+        }
+    }
+
+    /// Wires the peer connection manager's callbacks to this client. Idempotent; called whenever
+    /// the peers are (re)built.
+    private func wirePeerCallbacks(_ pcMgr: any PeerConnectionManagerProtocol) {
+        pcMgr.onStreamAvailable = { [weak self] stream, mediaTypes, trackMetadata in
+            self?.remoteStreamAdded(stream, mediaTypes: mediaTypes, metadata: trackMetadata)
+        }
+        pcMgr.onStreamUnavailable = { [weak self] streamId in
+            self?.remoteStreamRemoved(streamId)
+        }
+        pcMgr.onDtmfSent = { [weak self] event in
+            self?.onDtmfSent?(event)
+        }
+        pcMgr.onSubscribingIceConnectionStateChange = { [weak self] state in
+            self?.peerIceStateChanged(state, peer: "subscribe")
+        }
+        pcMgr.onPublishingIceConnectionStateChange = { [weak self] state in
+            self?.peerIceStateChanged(state, peer: "publish")
+        }
+        pcMgr.onHeartbeat = { [weak self] in
+            self?.gatewayHeartbeat()
+        }
     }
 
     /// Reuse the existing peer connection manager (rebuilding its peer connections) or create one.
@@ -443,6 +541,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// from leaking them.
     private func preparePeerConnectionManager() throws -> any PeerConnectionManagerProtocol {
         if let existing = peerConnectionManager {
+            rememberSubscribeMids(from: existing)
             try existing.resetPeerConnections()
             return existing
         }
@@ -464,33 +563,79 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         return newPCMgr
     }
 
-    /// Disconnect from the BRTC platform.
+    /// Disconnect from the BRTC platform. Returns at once in every state. While the SDK is
+    /// recovering a lost connection, local media stops and the audio device is released at once;
+    /// the `leave` is sent as soon as the session is back, and if the recovery fails nothing more
+    /// is sent (no connection is made just to leave).
     public func disconnect() async {
-        reconnectState.setIntentional(true)
-        // Wait for a running reconnect to fully stop before tearing the session down -
-        // cancellation alone does not stop it, since its awaits inside establishSession() do
-        // not observe cancellation on their own. Without this a reconnect that was already
-        // mid-attempt can finish after cleanupSession() runs and resurrect the connection this
-        // call was meant to end, firing a spurious onReady on a session the application was
-        // just told is gone.
-        await reconnectState.stop()
+        let was = lifecycle.requestLeave()
+        // A recovery waiting for gateway offers to be applied stops waiting (after requestLeave,
+        // so a wait that starts from here on sees the leave and does not begin)
+        gatewayOffers.releaseWaiters()
+        heartbeatWatchdog.disarm()
+        networkMonitor.stop()
+        if was == .recovering {
+            await stopLocalMedia()
+            // The attempts that go on only to deliver the leave need signaling alone: the audio
+            // device is released now, not when they finish
+            if let device = mixingDevice {
+                _ = device.terminateDevice()
+                mixingDevice = nil
+                audioDeviceReleasedForLeave = true
+            }
+            if lifecycle.claimLeaveDuringRebuild() {
+                // recoverSession already answered recovered: true on the recovery socket: the leave goes now,
+                // and the rebuild in progress ends without sending anything more
+                await signaling?.disconnect()
+                Logger.shared.info("Disconnect requested during a recovery's rebuild - leave sent")
+                return
+            }
+            Logger.shared.info("Disconnect requested during recovery - the attempts go on quietly until a leave can be sent")
+            return
+        }
         await self.cleanupSession()
         Logger.shared.info("Disconnected from BRTC")
     }
 
+    /// Stops and forgets every published stream's local tracks, without renegotiating.
+    private func stopLocalMedia() async {
+        guard let pcManager = peerConnectionManager else {
+            return
+        }
+        await publishLock.withLock {
+            for streamId in pcManager.publishedStreamIds() {
+                pcManager.removeLocalTracks(streamId: streamId)
+            }
+        }
+    }
+
     // MARK: - Private: Session Cleanup
 
-    private func cleanupSession() async {
+    /// Tears the session down. `sendLeave` false drops the socket without `leave` (it was already
+    /// sent, or there is no session to leave).
+    private func cleanupSession(sendLeave: Bool = true) async {
         // Before the peer connections close: the final read has to see them alive
         await endCallStatsTrace(reason: "session cleanup")
         await endInCallStatsTrace(reason: "session cleanup")
         isConnected = false
         hasActiveCall = false
+        heartbeatWatchdog.disarm()
+        networkMonitor.stop()
+        endAllCallStreams(reportUnavailable: false)
+        knownMidsLock.lock()
+        knownMids.removeAll()
+        knownMidsLock.unlock()
         peerConnectionManager?.cleanup()
         peerConnectionManager = nil
+        // Already nil when disconnect() during a recovery released the device
         _ = mixingDevice?.terminateDevice()
         mixingDevice = nil
-        await signaling?.disconnect()
+        audioDeviceReleasedForLeave = false
+        if sendLeave {
+            await signaling?.disconnect()
+        } else {
+            await signaling?.abandon()
+        }
         signaling = nil
     }
 
@@ -691,131 +836,762 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         return snapshot
     }
 
-    // MARK: - Private: Reconnect
+    // MARK: - Private: Connection Lifecycle
 
-    /// Decide what to do about a websocket that closed without the application asking.
-    private func handleSocketClosed() {
-        guard !reconnectState.isIntentional() else {
-            Logger.shared.debug("WebSocket closed after disconnect() - not reconnecting")
-            return
-        }
-        if let fatal = classifyFatalHandshake(reconnectState.getLastCloseStatusCode()) {
-            Logger.shared.error("Gateway refused the connection (\(fatal)) - not reconnecting")
-            failSession(fatal)
-            return
-        }
-        let closeCode = reconnectState.getLastCloseCode()
-        guard let closeCode, retryableCloseCodes.contains(closeCode) else {
-            // Only 1001 means "come back on this session". Everything else - including no close
-            // frame at all - means retrying would just recreate the same failure, so tear down
-            // and let the application (or a fresh connect()) decide what to do next.
-            Logger.shared.error("WebSocket closed with non-retryable close code \(closeCode.map(String.init) ?? "none") - not reconnecting")
-            failSession(.nonRetryableClose(closeCode))
-            return
-        }
-        // If a reconnect is already running, this close is folded into it (it will notice and
-        // loop again right before it would otherwise report success) rather than racing a
-        // second, competing attempt against the first.
-        reconnectState.beginIfIdle { [weak self] in
-            await self?.reconnect()
-        }
-    }
-
-    /// Re-establish the session with bounded exponential backoff, then restore published streams.
-    private func reconnect() async {
-        var delay = reconnectBaseDelay
-        var lastError: Error = BandwidthRTCError.webSocketDisconnected
-
-        for attempt in 1...maxReconnectAttempts {
-            // Jitter matters here specifically: a gateway drain evicts every idle endpoint on an
-            // instance within the same sweep, so without it they all wake and retry in lockstep.
-            let jittered = delay + Double.random(in: 0...(delay * jitterFraction))
-            try? await Task.sleep(nanoseconds: UInt64(jittered * 1_000_000_000))
-            if reconnectState.isIntentional() || Task.isCancelled { return }
-
-            // Discard any "again requested" left over from a close during backoff or a prior,
-            // already-retried failed attempt - it does not describe this attempt yet, and
-            // leaving it set would make the check below after a real success fire on a stale
-            // signal instead of a fresh one.
-            _ = reconnectState.consumeAgainRequested()
-
-            Logger.shared.info("Reconnect attempt \(attempt)/\(maxReconnectAttempts)")
-            reconnectState.setLastCloseStatusCode(nil)
-            reconnectState.setLastCloseCode(nil)
-            do {
-                try await establishSession()
-            } catch {
-                lastError = error
-                Logger.shared.warn("Reconnect attempt \(attempt) failed: \(error)")
-                if let fatal = fatalHandshakeError(for: error) {
-                    Logger.shared.error("Gateway refused the connection - not retrying")
-                    await cleanupSession()
-                    onDisconnected?(fatal)
+    /// The single entry point for a connection the application did not ask to lose: a socket
+    /// close or error, a ping with no reply (which closes the socket), a missed data-channel
+    /// heartbeat, a failed peer connection, or the OS reporting the network lost or changed.
+    func connectionLost(_ loss: ConnectionLoss) {
+        switch lifecycle.decide(loss) {
+        case .ignore:
+            Logger.shared.debug("Connection loss ignored (\(loss)): no established session")
+        case .noteDuringRecovery:
+            Logger.shared.debug("Connection loss during recovery (\(loss))")
+        case .endSession:
+            Logger.shared.error("Session ended by the gateway (\(loss))")
+            isConnected = false
+            heartbeatWatchdog.disarm()
+            let closeCode: Int?
+            if case let .socketClosed(code, _) = loss {
+                closeCode = code
+            } else {
+                closeCode = nil
+            }
+            let gen = lifecycle.currentGeneration
+            let session = lifecycle.currentSession
+            // Kept in the recovery task slot so a connect() made before the teardown has finished
+            // waits for it (stopRecoveryTask) instead of building a session the teardown would
+            // then take apart
+            let task = Task { [weak self] in
+                guard let self else {
                     return
                 }
-                delay = min(delay * 2, maxReconnectDelay)
+                await self.endSessionForGood(.nonRetryableClose(closeCode), generation: gen, session: session)
+            }
+            recoveryTask.set(task, generation: gen)
+        case .startRecovery:
+            Logger.shared.warn("Connection lost (\(loss)) - recovering the session")
+            isConnected = false
+            heartbeatWatchdog.disarm()
+            let gen = lifecycle.currentGeneration
+            let task = Task { [weak self] in
+                guard let self else {
+                    return
+                }
+                await self.runRecovery(generation: gen)
+            }
+            recoveryTask.set(task, generation: gen)
+        }
+    }
+
+    /// Recovers the session: attempts one at a time, with the same device id and a rising attempt
+    /// number, inside the recovery window. If none succeeded the session ends.
+    private func runRecovery(generation gen: Int) async {
+        let session = lifecycle.currentSession
+        let recovery = lifecycle.currentRecovery
+        let clock = recoveryClock
+        let window = options?.recoveryWindow ?? RtcOptions().recoveryWindow
+        let pause = options?.recoveryAttemptInterval ?? 1
+
+        guard let sig = signaling, let pcm = peerConnectionManager else {
+            await endSessionForGood(.reconnectFailed("no session to recover"), generation: gen, session: session)
+            return
+        }
+
+        // While the old peers still exist: their mids, and the stats traces' final reads
+        rememberSubscribeMids(from: pcm)
+        // What the recovery reports against: the streams held at the loss, the track each had
+        // then (for the old-to-new track id map), and the window. A loss before the previous
+        // recovery completed (during its republish) continues it: its baseline and its window
+        // carry over.
+        let baseline = lifecycle.recoveryBaseline(ifNone: RecoveryBaseline(
+            streams: Set(callStreams.heldStreamIds()),
+            trackIds: callStreams.heldTrackIds(),
+            deadline: clock.now().addingTimeInterval(window)
+        ))
+        let streamsAtLoss = baseline.streams
+        let trackIdsAtLoss = baseline.trackIds
+        let deadline = baseline.deadline
+        await endCallStatsTrace(reason: "connection lost")
+        await endInCallStatsTrace(reason: "connection lost")
+
+        // Before the first attempt, and once per recovery the application hears of
+        reportReconnecting(session: session)
+
+        // The old socket is dropped without `leave`, so a later recoverSession can resume the session
+        await sig.abandon()
+
+        // The most recent refusal that names a cause (HTTP 403 or 409), for the terminal error
+        var lastRefusal: BandwidthRTCError?
+        // A recovery continued after a loss during the previous one's republish may find its
+        // window already over: no attempt starts at or after the window's end
+        if clock.now() >= deadline {
+            await endSessionAfterRecoveryWindow(lastRefusal: lastRefusal, generation: gen, session: session)
+            return
+        }
+        // After the application's disconnect() the attempts go on quietly inside what is left of
+        // the window: the session is still held by the gateway, and only a leave is owed
+        while lifecycle.isCurrent(gen) {
+            let attempt = lifecycle.nextAttempt()
+            var outcome = await runRecoveryAttempt(attempt, sig: sig, deadline: deadline, clock: clock)
+            if outcome != .recovered {
+                lifecycle.endRebuild()
+            }
+            guard lifecycle.isCurrent(gen) else {
+                return
+            }
+            if lifecycle.isLeaveSentDuringRebuild {
+                // disconnect() sent the leave while this attempt rebuilt the peers: whatever the
+                // rebuild's outcome, nothing more is sent and nothing reported
+                await finishWithoutSession()
+                return
+            }
+            if let code = lifecycle.terminalCloseCode {
+                await endSessionForGood(.nonRetryableClose(code), generation: gen, session: session)
+                return
+            }
+            if outcome == .recovered {
+                let settled = await completeRecovery(
+                    generation: gen,
+                    session: session,
+                    recovery: recovery,
+                    streamsAtLoss: streamsAtLoss,
+                    trackIdsAtLoss: trackIdsAtLoss
+                )
+                if settled {
+                    return
+                }
+                // The connection was lost again after the attempt's last check, before the
+                // session was marked back: a failed attempt of this recovery. Nothing was
+                // reported and the streams are as they were; the next attempt presents them again
+                await sig.abandon()
+                if let code = lifecycle.terminalCloseCode {
+                    await endSessionForGood(.nonRetryableClose(code), generation: gen, session: session)
+                    return
+                }
+                outcome = .failed
+            }
+            if outcome == .closedWithoutSession {
+                await finishWithoutSession()
+                return
+            }
+            if outcome == .leaveOwed {
+                // The application has left and the gateway has the session again: the leave is
+                // sent on this socket and it is closed; nothing is rebuilt and nothing reported
+                await cleanupSession()
+                lifecycle.ended(generation: gen)
+                Logger.shared.info("Disconnected from BRTC (leave sent on a recovery connect)")
+                return
+            }
+            Logger.shared.warn("Recovery attempt \(attempt) ended: \(outcome)")
+            if let refusal = classifyFatalHandshake(lastCloseStatus.get()) {
+                lastRefusal = refusal
+            }
+            if !Self.retriesAfter(outcome) {
+                // Not followed by another attempt (see retriesAfter): the window ended on an
+                // attempt whose socket never opened
+                await endSessionAfterRecoveryWindow(lastRefusal: lastRefusal, generation: gen, session: session)
+                return
+            }
+            // No attempt starts at or after the window's end, so an attempt that fails then ends
+            // the session at once, and a pause running into the window's end is cut there
+            if clock.now() >= deadline {
+                await endSessionAfterRecoveryWindow(lastRefusal: lastRefusal, generation: gen, session: session)
+                return
+            }
+            await lifecycle.pause(until: min(clock.now().addingTimeInterval(pause), deadline), clock: clock)
+            if clock.now() >= deadline {
+                await endSessionAfterRecoveryWindow(lastRefusal: lastRefusal, generation: gen, session: session)
+                return
+            }
+        }
+    }
+
+    /// Whether a failed attempt is followed by another inside the window. A gateway that refuses
+    /// `recoverSession` (`recovered: false`, or an error reply other than method-not-found) counts
+    /// as a failed attempt like any other: the same device id tries again after the pause. This is the one place that decides it.
+    private static func retriesAfter(_ outcome: RecoveryAttemptOutcome) -> Bool {
+        switch outcome {
+        case .failed, .cannotRecover:
+            return true
+        case .recovered, .abandoned, .leaveOwed, .closedWithoutSession:
+            return false
+        }
+    }
+
+    /// The recovery window ended without a recovery: every held call stream is reported ended,
+    /// then the one terminal error.
+    private func endSessionAfterRecoveryWindow(lastRefusal: BandwidthRTCError?, generation gen: Int, session: Int) async {
+        if lifecycle.isLeaveRequested {
+            // The application has left: nothing is sent and nothing reported
+            await finishWithoutSession()
+            return
+        }
+        let cause = lastRefusal.map { "\($0.localizedDescription)" } ?? "no recovery within the recovery window"
+        Logger.shared.error("Session not recovered: \(cause)")
+        await endSessionForGood(.reconnectFailed(cause), generation: gen, session: session)
+    }
+
+    /// One recovery connect: the WebSocket with `recover=<attempt>`, `recoverSession` as its first
+    /// RPC, then new peers. Succeeds only once both new peers are connected; a loss before that
+    /// fails the attempt.
+    private func runRecoveryAttempt(
+        _ attempt: Int,
+        sig: any SignalingClientProtocol,
+        deadline: Date,
+        clock: RecoveryClock
+    ) async -> RecoveryAttemptOutcome {
+        guard let authParams else {
+            return .failed
+        }
+        // A stream that became new during an earlier attempt of this recovery (or while the
+        // previous completion was interrupted) and was never announced goes with that attempt:
+        // it is not presented, and if this attempt's answer offers it again it is a stream new to
+        // the SDK, with the details of this answer. What is presented is exactly the call streams
+        // held, captured at the loss.
+        for streamId in callStreams.unannouncedStreamIds() {
+            callStreams.release(streamId)
+        }
+        // The mids of the peers a failed earlier attempt built: a held stream it brought back
+        // holds a track negotiated there, and is presented with that track's mid
+        if let pcm = peerConnectionManager {
+            rememberSubscribeMids(from: pcm)
+        }
+        let params = recoverSessionParams(attempt: attempt)
+        Logger.shared.info("Recovery attempt \(attempt): presenting \(params.publishStreamIds.count) published and \(params.subscribeStreams.count) subscribed stream(s)")
+
+        lastCloseStatus.set(nil)
+        // Whatever the previous attempt left behind (a socket whose send failed can still be
+        // marked connected) is dropped first, so this connect cannot fail with alreadyConnected
+        await sig.abandon()
+        do {
+            try await sig.connect(authParams: authParams, options: options, recoverAttempt: attempt)
+        } catch {
+            return .failed
+        }
+
+        // An attempt whose socket has not opened when the window ends is abandoned; one that is
+        // open and waiting for the recoverSession reply is left to finish
+        let abandoned = AbandonFlag()
+        let windowWatch = Task {
+            await clock.sleep(until: deadline)
+            guard !Task.isCancelled else {
+                return
+            }
+            if await !sig.isSocketOpen() {
+                abandoned.set()
+                await sig.abandon()
+            }
+        }
+        defer {
+            windowWatch.cancel()
+        }
+
+        // The offers the new peers are built from: the recovered ones, or, from a gateway that does
+        // not know recoverSession, those of the ordinary setup on this same connection
+        let publishOffer: SdpOffer?
+        let subscribeOffer: SdpOffer?
+        do {
+            let result = try await sig.recoverSession(params: params)
+            windowWatch.cancel()
+            guard result.recovered == true else {
+                Logger.shared.warn("Gateway cannot recover the session (\(result.reason ?? "no reason"))")
+                await sig.abandon()
+                return .cannotRecover
+            }
+            if lifecycle.isLeaveRequested {
+                return .leaveOwed
+            }
+            publishOffer = result.publishSdpOffer
+            subscribeOffer = result.subscribeSdpOffer
+            lifecycle.beginRebuild()
+        } catch BandwidthRTCError.rpcError(let code, _) where code == Self.jsonRpcMethodNotFound {
+            windowWatch.cancel()
+            if lifecycle.isLeaveRequested {
+                // Only a leave is owed, and this connection holds no session to leave: it is
+                // closed with no setup and no leave, and the attempts stop
+                await sig.abandon()
+                return .closedWithoutSession
+            }
+            // A server without session recovery: the ordinary setup on
+            // this same connection with the same id. For the application it is a recovery that
+            // brought no stream back; its `ready` is not passed on (a recovered socket).
+            Logger.shared.warn("recoverSession is not known to this gateway - setting the session up on the same connection")
+            do {
+                let media = try await sig.setMediaPreferences(autoAccept: options?.autoAccept ?? true)
+                publishOffer = media.publishSdpOffer
+                subscribeOffer = media.subscribeSdpOffer
+            } catch {
+                Logger.shared.warn("Setup after method-not-found failed: \(error)")
+                await sig.abandon()
+                return .failed
+            }
+        } catch BandwidthRTCError.rpcError(let code, let message) {
+            // Any other error reply is a refusal
+            Logger.shared.warn("recoverSession answered with an error (\(code): \(message)) - a refused attempt")
+            await sig.abandon()
+            return .cannotRecover
+        } catch {
+            return abandoned.isSet ? .abandoned : .failed
+        }
+
+        do {
+            try await rebuildPeers(publishOffer: publishOffer, subscribeOffer: subscribeOffer, sig: sig)
+        } catch {
+            Logger.shared.warn("Rebuilding the peers after recoverSession failed: \(error)")
+            await sig.abandon()
+            return .failed
+        }
+        // The gateway sends its next offer as soon as it has the answers to the recovered offers,
+        // so one can still be waiting or being applied when both new peers have connected. The
+        // recovery is complete only once none is: each one ends when it has been answered, or
+        // dropped because the application left, or failed. disconnect() ends the wait at once
+        // (the recovery then finishes with a leave, and those answers are not sent).
+        if gatewayOffers.count > 0 {
+            Logger.shared.info("Recovery waiting for \(gatewayOffers.count) gateway offer(s) to be applied")
+        }
+        let lifecycle = self.lifecycle
+        await gatewayOffers.waitUntilNoneInProgress(unless: { lifecycle.isLeaveRequested })
+        if lifecycle.consumeLossDuringStep() {
+            await sig.abandon()
+            return .failed
+        }
+        // Every surviving stream now holds its new track; the previous pair can go
+        peerConnectionManager?.closeRetiredPeerConnections()
+        return .recovered
+    }
+
+    /// The streams a recovery presents: every published stream, and every held call stream whose
+    /// mid is known (a stream with no known mid is not presented).
+    private func recoverSessionParams(attempt: Int) -> RecoverSessionParams {
+        let publishIds = peerConnectionManager?.publishedStreamIds() ?? []
+        knownMidsLock.lock()
+        let mids = knownMids
+        knownMidsLock.unlock()
+        let subscribe = callStreams.heldTrackIds()
+            .compactMap { streamId, trackId -> RecoverSessionSubscribeStream? in
+                guard let mid = mids[trackId] else {
+                    Logger.shared.warn("Call stream \(streamId) has no known mid - not presented")
+                    return nil
+                }
+                return RecoverSessionSubscribeStream(streamId: streamId, mid: mid)
+            }
+            .sorted { $0.streamId < $1.streamId }
+        return RecoverSessionParams(
+            attempt: attempt,
+            publishStreamIds: publishIds,
+            subscribeStreams: subscribe,
+            autoAccept: options?.autoAccept ?? true
+        )
+    }
+
+    /// JSON-RPC 2.0 "method not found", what a gateway from before recovery answers to
+    /// recoverSession.
+    private static let jsonRpcMethodNotFound = -32601
+
+    /// New peers from the gateway's offers: answer both, let the stream callbacks the new
+    /// subscribe peer queued on the main queue run, and wait for both peers to connect. The
+    /// previous pair is left open.
+    private func rebuildPeers(publishOffer: SdpOffer?, subscribeOffer: SdpOffer?, sig: any SignalingClientProtocol) async throws {
+        guard let pcMgr = peerConnectionManager else {
+            throw BandwidthRTCError.notConnected
+        }
+        // The new pair is built while the previous one stays open: its remote tracks stay in the
+        // application's streams until the new tracks have been attached
+        rememberSubscribeMids(from: pcMgr)
+        try pcMgr.beginPeerReplacement()
+        wirePeerCallbacks(pcMgr)
+        callStreams.beginRecovery()
+        try await answerInitialOffers(
+            publishOffer: publishOffer,
+            subscribeOffer: subscribeOffer,
+            pcMgr: pcMgr,
+            sig: sig
+        )
+        // The manager delivers each new remote stream with DispatchQueue.main.async while the
+        // offer is applied; by the time this hop runs they have been attached to their streams
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async {
+                continuation.resume()
+            }
+        }
+        try await pcMgr.waitForPublishIceConnected()
+        try await pcMgr.waitForSubscribeIceConnected()
+        // The previous pair is closed by the caller, and only once the attempt counts as
+        // recovered: a loss during this rebuild fails the attempt and the previous pair stays
+    }
+
+    /// The peers are rebuilt: restore publishing, then complete the recovery and report it. The
+    /// recovery is complete before any application callback runs, so a handler that calls back
+    /// into the SDK (and waits for it) is not waiting on the recovery that is calling it.
+    ///
+    /// Returns false when the connection was lost again before the session was marked back: the
+    /// caller counts the attempt as failed, and nothing is reported or changed for the streams.
+    /// Returns true otherwise: the recovery completed and was reported, or the application left,
+    /// or a loss during the republish started the attempts again on a new task, which reports the
+    /// recovery when one completes (nothing is reported here then).
+    ///
+    /// Reported in this order, once per recovery: `onStreamUnavailable` for each stream held at
+    /// the loss that the gateway did not bring back, `onStreamRecovered` for each that it did,
+    /// `onReconnected`, then `onStreamAvailable` for each stream that became new during the
+    /// recovery.
+    private func completeRecovery(
+        generation gen: Int,
+        session: Int,
+        recovery: Int,
+        streamsAtLoss: Set<String>,
+        trackIdsAtLoss: [String: String]
+    ) async -> Bool {
+        beforeSessionMarkedBack?()
+        // One step decides whether the application has left, the connection was lost again, or
+        // the session is back. A disconnect() racing with it then either finds the session still
+        // recovering with the rebuild over (its claim of the leave fails, and the leave is sent
+        // here, once), or finds it back (its own cleanup sends the leave, and the completion
+        // below reports nothing for a session the application left).
+        switch lifecycle.settleRebuild() {
+        case .left(let leaveSent):
+            // The application has left: nothing is reported. The cleanup releases the streams
+            // quietly and sends the leave, unless disconnect() already sent it during the rebuild.
+            if leaveSent {
+                await finishWithoutSession()
+                return true
+            }
+            await cleanupSession()
+            lifecycle.ended()
+            Logger.shared.info("Disconnected from BRTC (leave sent after recovery)")
+            return true
+        case .lost(let missed):
+            // Lost again after the attempt's last check, while the session was still marked as
+            // recovering: the session never came back
+            Logger.shared.warn("Connection lost again (\(missed)) as the session came back - a failed attempt")
+            return false
+        case .back:
+            break
+        }
+        // The SDK's own republish below does not depend on isConnected: until the completion
+        // point every application action fails at once, the republish included
+        hasActiveCall = true
+        startCallStatsTrace()
+
+        var republishError: Error?
+        do {
+            try await republishRetainedStreams()
+        } catch {
+            if lifecycle.isConnectedState {
+                // The session is up; only publishing was not restored
+                Logger.shared.error("Failed to restore published streams after recovery: \(error)")
+                republishError = error
+            } else {
+                Logger.shared.warn("Republish after recovery interrupted by another lost connection")
+            }
+        }
+        // disconnect() during the republish has already torn the session down and released every
+        // stream: nothing is reported for a session the application has left
+        guard lifecycle.isCurrent(gen) else {
+            Logger.shared.info("Disconnected during the republish after recovery - nothing reported")
+            return true
+        }
+        // The completion point. The client reads connected from here, so an action made inside
+        // any callback below is sent. A connect() made during the recovery returns before the
+        // callbacks run; nothing else was waiting, every other action made during the recovery
+        // failed at once.
+        let completed = lifecycle.recoveryComplete(recovery: recovery) {
+            self.isConnected = true
+        }
+        guard completed else {
+            // Lost again during the republish: the attempts have started again on a new task,
+            // with the same baseline and window. The streams stay as they are and nothing is
+            // reported until a recovery completes.
+            Logger.shared.warn("Connection lost again before the recovery completed - the next attempt reports it")
+            return true
+        }
+        Logger.shared.info("Session recovered")
+
+        // Streams held at the loss that the gateway did not bring back ended during the outage.
+        // They stop being held now (so a later recovery does not present them) and are reported
+        // below. A stream that became new during the recovery and was not brought back by the
+        // attempt that completed it was never announced: it is dropped silently.
+        var ended: [(streamId: String, emptyContainer: () -> Void)] = []
+        for streamId in callStreams.notRecovered() {
+            if streamsAtLoss.contains(streamId), callStreams.isAnnounced(streamId), let emptyContainer = callStreams.detach(streamId) {
+                ended.append((streamId: streamId, emptyContainer: emptyContainer))
+            } else {
+                callStreams.release(streamId)
+            }
+        }
+        var recovered: [StreamRecoveredEvent] = []
+        let currentTrackIds = callStreams.heldTrackIds()
+        for streamId in callStreams.heldStreamIds() {
+            // A stream the application has not been told about yet is announced as new below
+            // (announceWaitingCallStreams), never as recovered
+            guard streamsAtLoss.contains(streamId), callStreams.isAnnounced(streamId), let stream = callStreams.stream(for: streamId) else {
                 continue
             }
-
-            // The socket is back. Restore published streams once; a failure here leaves the
-            // session up but not publishing, so it has to reach the application rather than
-            // being retried into a 409 from the gateway.
-            do {
-                try await republishRetainedStreams()
-            } catch {
-                // The most likely reason republish itself throws is the socket dying again
-                // mid-republish - which is exactly when the close handler sets
-                // againRequested rather than scheduling a competing attempt, since this loop
-                // is still marked running. Check for that before telling the application the
-                // session is up but not publishing; it may not be up at all.
-                if reconnectState.consumeAgainRequested() {
-                    Logger.shared.warn("Session dropped again during republish - retrying")
-                    delay = reconnectBaseDelay
-                    continue
-                }
-                Logger.shared.error("Failed to restore published streams after reconnect: \(error)")
-                onDisconnected?(.publishFailed(error.localizedDescription))
-                return
+            var trackIds: [String: String] = [:]
+            if let oldTrackId = trackIdsAtLoss[streamId], let newTrackId = currentTrackIds[streamId] {
+                trackIds[oldTrackId] = newTrackId
             }
-
-            // A close can arrive between establishSession() succeeding and here - the "close"
-            // event fires as soon as the socket drops, which can be before republish even
-            // finishes - fast enough that handleSocketClosed()'s "already running" check would
-            // otherwise fold it into this same attempt and never schedule anything to fix the
-            // session it describes. Check the flag it left rather than assuming the session
-            // that was healthy a moment ago still is.
-            guard reconnectState.consumeAgainRequested() else {
-                Logger.shared.info("Reconnected")
-                return
-            }
-            Logger.shared.warn("Session dropped again before reconnect could finish - retrying")
-            delay = reconnectBaseDelay
+            recovered.append(StreamRecoveredEvent(streamId: streamId, stream: stream, trackIds: trackIds))
         }
 
-        // Reached by exhausting every attempt; a refusal we will not retry returns from inside
-        // the loop above instead of falling through to here.
-        Logger.shared.error("Reconnect attempts exhausted: \(lastError)")
+        // Once the application calls disconnect() (even from one of these callbacks) nothing more
+        // is reported; the streams are released quietly.
+        for (streamId, emptyContainer) in ended {
+            if !lifecycle.hasLeft(session: session) {
+                callStreamUnavailable(streamId)
+                onStreamUnavailable?(streamId)
+            }
+            emptyContainer()
+        }
+        for event in recovered where !lifecycle.hasLeft(session: session) {
+            callStreamAvailable(event.streamId)
+            onStreamRecovered?(event)
+        }
+        reportReconnected(session: session)
+        announceWaitingCallStreams(session: session)
+        if let republishError, !lifecycle.hasLeft(session: session) {
+            onDisconnected?(.publishFailed(republishError.localizedDescription))
+        }
+        return true
+    }
+
+    /// `onReconnecting`, once per recovery the application hears of. Not for a loss before the
+    /// previous recovery completed, which continues that recovery; and not yet for a loss while
+    /// the previous `onReconnected` is being delivered: `reportReconnected` delivers that one
+    /// right after it.
+    private func reportReconnecting(session: Int) {
+        guard lifecycle.claimReconnecting(), !lifecycle.hasLeft(session: session) else {
+            return
+        }
+        onReconnecting?()
+    }
+
+    /// `onReconnected` for the recovery that just completed, then the `onReconnecting` of a
+    /// recovery that started while the completion was being reported.
+    private func reportReconnected(session: Int) {
+        if !lifecycle.hasLeft(session: session) {
+            onReconnected?()
+        }
+        if lifecycle.reconnectedDelivered(), !lifecycle.hasLeft(session: session) {
+            onReconnecting?()
+        }
+    }
+
+    /// The application asked to leave and the session never came back: tear down without sending
+    /// anything, and without a terminal event (the application asked for this).
+    private func finishWithoutSession() async {
+        await signaling?.abandon()
+        endAllCallStreams(reportUnavailable: false)
+        await cleanupSession(sendLeave: false)
+        lifecycle.ended()
+        Logger.shared.info("Disconnected from BRTC (no session to leave)")
+    }
+
+    /// Ends the session for good: every call stream is reported ended, then one terminal error.
+    ///
+    /// The teardown is finished before any application callback runs, so a handler that calls
+    /// connect() (or any other SDK method) acts on a client with no session left to tear down.
+    /// Everything here belongs to the session of generation `gen`: a connect() made meanwhile
+    /// waits for this task before building its session (stopRecoveryTask), and the lifecycle of
+    /// that newer session is never reset by this one.
+    private func endSessionForGood(_ error: BandwidthRTCError, generation gen: Int, session: Int) async {
+        // A connect() waiting for the recovery fails first, and one made during the teardown
+        // fails at once: nothing will bring this session back to release it
+        lifecycle.beginEnding(generation: gen)
+        // The streams stop being held now; each keeps its track until its onStreamUnavailable
+        // has been delivered below. One the application was never told about is dropped silently.
+        var ended: [(streamId: String, emptyContainer: () -> Void)] = []
+        for streamId in callStreams.heldStreamIds() {
+            guard callStreams.isAnnounced(streamId) else {
+                callStreams.release(streamId)
+                continue
+            }
+            if let emptyContainer = callStreams.detach(streamId) {
+                ended.append((streamId: streamId, emptyContainer: emptyContainer))
+            }
+        }
+        await signaling?.abandon()
         await cleanupSession()
-        onDisconnected?(.reconnectFailed(lastError.localizedDescription))
+        lifecycle.ended(generation: gen)
+        // The teardown is finished: a connect() made from here on (from one of the callbacks
+        // below, even one that waits for it) has nothing to wait for
+        recoveryTask.clear(ifGeneration: gen)
+
+        // Once the application calls disconnect() (before this, or from one of these callbacks)
+        // nothing more is reported for the session: the streams are released quietly and there
+        // is no terminal error
+        for (streamId, emptyContainer) in ended {
+            if !lifecycle.hasLeft(session: session) {
+                callStreamUnavailable(streamId)
+                onStreamUnavailable?(streamId)
+            }
+            emptyContainer()
+        }
+        guard !lifecycle.hasLeft(session: session) else {
+            Logger.shared.info("Session ended after disconnect() - no terminal error reported")
+            return
+        }
+        onDisconnected?(error)
     }
 
-    /// Tear the session down and tell the application, for failures we will not retry.
-    private func failSession(_ error: BandwidthRTCError) {
-        Task { [weak self] in
-            await self?.cleanupSession()
-            self?.onDisconnected?(error)
+    /// Stops a running recovery and waits for its task to finish. The caller has already moved
+    /// the lifecycle to a new generation, so the loop exits at its next check; abandoning the
+    /// socket fails any RPC it is waiting on.
+    private func stopRecoveryTask() async {
+        guard let task = recoveryTask.take() else {
+            return
+        }
+        await signaling?.abandon()
+        task.cancel()
+        await task.value
+    }
+
+    private func rememberSubscribeMids(from pcm: any PeerConnectionManagerProtocol) {
+        let mids = pcm.subscribeMids()
+        knownMidsLock.lock()
+        knownMids.merge(mids) { _, new in new }
+        knownMidsLock.unlock()
+    }
+
+    // MARK: - Private: Call Streams
+
+    /// A remote stream arrived on the subscribe peer. It is attached to the SDK-owned stream for
+    /// its id: a new call stream is delivered once; a known one gets the new track. During a
+    /// recovery nothing is delivered here; `completeRecovery` reports every stream once the
+    /// recovery is complete. A new call stream that arrives after the peers were rebuilt but
+    /// before the recovery's `onReconnected` has returned (during the republish) is held too.
+    private func remoteStreamAdded(_ stream: RTCMediaStream, mediaTypes: [MediaType], metadata: TrackMetadata?) {
+        guard let pcm = peerConnectionManager else {
+            return
+        }
+        let outcome = callStreams.attach(
+            streamId: stream.streamId,
+            track: stream.audioTracks.first,
+            mediaTypes: mediaTypes,
+            metadata: metadata,
+            makeContainer: { pcm.makeRemoteStreamContainer(streamId: $0) }
+        )
+        if lifecycle.isRecovering {
+            return
+        }
+        switch outcome {
+        case .added(let rtcStream):
+            // Held until the recovery has completed and its onReconnected has returned; then
+            // announceWaitingCallStreams announces it. The check comes after the attach, so a
+            // stream the completion does not see yet is announced here once the hold is over.
+            guard !lifecycle.holdsNewCallAnnouncements else {
+                Logger.shared.debug("Call stream \(rtcStream.streamId) held until the recovery completes")
+                return
+            }
+            announceCallStream(rtcStream.streamId)
+        case .recovered(let event):
+            onStreamRecovered?(event)
+        case .duplicate:
+            Logger.shared.debug("Remote stream \(stream.streamId) delivered again - ignored")
         }
     }
 
-    /// Handshake rejections surfaced through the RPC layer rather than the upgrade response.
-    /// The only source of a fatal classification today is `lastCloseStatusCode`, an HTTP status
-    /// on the upgrade response - a JSON-RPC error code from a later call, if the gateway ever
-    /// sends one for the same condition, is a different numbering scheme entirely and is not
-    /// comparable against it, so this does not attempt to guess at one.
-    private func fatalHandshakeError(for error: Error) -> BandwidthRTCError? {
-        if let fatal = classifyFatalHandshake(reconnectState.getLastCloseStatusCode()) { return fatal }
-        if case BandwidthRTCError.invalidToken = error { return .invalidToken }
-        return nil
+    /// Delivers `onStreamAvailable` for a held stream, once: whichever path claims it first.
+    private func announceCallStream(_ streamId: String) {
+        guard let stream = callStreams.stream(for: streamId), callStreams.claimAnnouncement(streamId) else {
+            return
+        }
+        callStreamAvailable(streamId)
+        onStreamAvailable?(stream)
+    }
+
+    /// Every held stream that became new during a recovery and has not been announced yet. Called
+    /// once the recovery has completed, after its onReconnected.
+    private func announceWaitingCallStreams(session: Int) {
+        // A recovery that started meanwhile announces them when it completes
+        guard !lifecycle.holdsNewCallAnnouncements else {
+            return
+        }
+        for streamId in callStreams.unannouncedStreamIds() {
+            guard !lifecycle.hasLeft(session: session) else {
+                return
+            }
+            announceCallStream(streamId)
+        }
+    }
+
+    /// The subscribe peer removed a remote stream: its call ended. While recovering, the old peers
+    /// are being replaced and the outcome for each stream is decided when the recovery completes.
+    private func remoteStreamRemoved(_ streamId: String) {
+        if lifecycle.isRecovering {
+            if callStreams.contains(streamId), !callStreams.isAnnounced(streamId) {
+                // A stream that became new during the recovery and ended before it completed: the
+                // application was never told about it, so it is dropped with no callback
+                Logger.shared.debug("Remote stream \(streamId) became new and ended during recovery - dropped")
+                callStreams.release(streamId)
+                return
+            }
+            Logger.shared.debug("Remote stream \(streamId) removed during recovery - decided when it completes")
+            return
+        }
+        guard callStreams.contains(streamId) else {
+            return
+        }
+        reportCallStreamEnded(streamId)
+    }
+
+    /// `onStreamUnavailable` once for a held stream, then the SDK stops holding it.
+    private func reportCallStreamEnded(_ streamId: String) {
+        // A stream the application was never told about is dropped silently
+        guard callStreams.isAnnounced(streamId) else {
+            callStreams.release(streamId)
+            return
+        }
+        callStreamUnavailable(streamId)
+        onStreamUnavailable?(streamId)
+        callStreams.release(streamId)
+    }
+
+    /// Every held call stream ended: reported one by one, or released silently when the
+    /// application asked to leave.
+    private func endAllCallStreams(reportUnavailable: Bool) {
+        for streamId in callStreams.heldStreamIds() {
+            if reportUnavailable {
+                reportCallStreamEnded(streamId)
+            } else {
+                callStreams.release(streamId)
+            }
+        }
+    }
+
+    // MARK: - Private: Loss Detectors
+
+    /// ICE state of either peer. A failed peer means the connection is lost. A disconnect is
+    /// usually transient and libwebrtc reconnects by itself, so it changes nothing.
+    private func peerIceStateChanged(_ state: RTCIceConnectionState, peer: String) {
+        Logger.shared.info("\(peer) ICE state changed: \(state.rawValue)")
+        if state == .failed {
+            connectionLost(.peerFailed)
+        }
+    }
+
+    /// A gateway heartbeat arrived; a gap of `heartbeatTimeout` after this one is a lost connection.
+    private func gatewayHeartbeat() {
+        guard lifecycle.currentState == .connected else {
+            return
+        }
+        heartbeatWatchdog.heartbeat(
+            timeout: options?.heartbeatTimeout ?? 10,
+            clock: recoveryClock
+        ) { [weak self] in
+            self?.connectionLost(.heartbeatTimeout)
+        }
+    }
+
+    /// The OS network changed. Losing or switching the network starts a recovery without waiting
+    /// for another detector; a network becoming available ends the pause between attempts early.
+    private func handleNetworkEvent(_ event: NetworkPathEvent) {
+        switch event {
+        case .lostOrChanged:
+            connectionLost(.networkChanged)
+        case .available:
+            lifecycle.cutPauseShort()
+        }
     }
 
     /// Re-attach every retained published stream to the new publishing peer connection and
@@ -852,7 +1628,11 @@ public final class BandwidthRTCClient: @unchecked Sendable {
 
     /// Publish local audio.
     /// Adds local tracks, then creates a client-initiated offer sent via offerSdp.
+    /// While the SDK is recovering a lost connection this fails at once with `notConnected` and
+    /// is never sent, also not after the recovery: call it again once the session is back.
     public func publish(audio: Bool = true, alias: String? = nil) async throws -> RtcStream {
+        // Nothing is queued during a recovery: not connected, so this fails at once and no local
+        // capture starts. The application publishes again once the session is back.
         guard isConnected, let pcManager = peerConnectionManager, let signalingClient = signaling else {
             throw BandwidthRTCError.notConnected
         }
@@ -948,12 +1728,19 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         peerConnectionManager?.setAudioEnabled(enabled)
     }
 
-    /// Send DTMF tones.
+    /// Send DTMF tones. While the SDK is recovering a lost connection the tones are dropped (and
+    /// logged as a warning), never played later.
     /// - Parameters:
     ///   - tone: The DTMF tones to send — characters from `[0-9,*,#,A-D]`
     ///   - duration: Tone duration in milliseconds (default 100, range 70–6000)
     ///   - interToneGap: Gap between tones in milliseconds (default 70, minimum 50)
     public func sendDtmf(_ tone: String, duration: Int = 100, interToneGap: Int = 70) {
+        // Nothing is queued during a recovery: the tone is dropped now and never played later.
+        // The call returns nothing, so the log is the only trace of it.
+        if lifecycle.isRecoveryUnderWay && !isConnected {
+            Logger.shared.warn("DTMF dropped: not connected while the session is recovering")
+            return
+        }
         peerConnectionManager?.sendDtmf(tone, duration: duration, interToneGap: interToneGap)
     }
 
@@ -981,14 +1768,20 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     // MARK: - Call Control (Low-Level)
 
     /// Request an outbound connection to a phone number, endpoint, or call ID.
+    /// While the SDK is recovering a lost connection this fails at once with `notConnected` and
+    /// is never sent, also not after the recovery: call it again once the session is back.
     public func requestOutboundConnection(id: String, type: EndpointType) async throws -> OutboundConnectionResult {
+        // During a recovery: not connected, so this fails at once and is never sent
         guard let sig = signaling, isConnected else { throw BandwidthRTCError.notConnected }
         hasActiveCall = true
         return try await sig.requestOutboundConnection(id: id, type: type)
     }
 
     /// Hang up a connection.
+    /// While the SDK is recovering a lost connection this fails at once with `notConnected` and
+    /// is never sent, also not after the recovery: call it again once the session is back.
     public func hangupConnection(endpoint: String, type: EndpointType) async throws -> HangupResult {
+        // During a recovery: not connected, so this fails at once and is never sent
         guard let sig = signaling, isConnected else { throw BandwidthRTCError.notConnected }
         Logger.shared.info("hangupConnection called (endpoint=\(endpoint), type=\(type))")
         let result = try await sig.hangupConnection(endpoint: endpoint, type: type)
@@ -999,7 +1792,10 @@ public final class BandwidthRTCClient: @unchecked Sendable {
 
     /// Accept a parked inbound call, allowing audio to flow.
     /// Used when `autoAccept: false` is set in RtcOptions; the call remains ringing until accepted.
+    /// While the SDK is recovering a lost connection this fails at once with `notConnected` and
+    /// is never sent, also not after the recovery: call it again once the session is back.
     public func acceptStream() async throws {
+        // During a recovery: not connected, so this fails at once and is never sent
         guard let sig = signaling, isConnected else { throw BandwidthRTCError.notConnected }
         Logger.shared.info("acceptStream called")
         try await sig.acceptStream()
@@ -1008,7 +1804,10 @@ public final class BandwidthRTCClient: @unchecked Sendable {
 
     /// Decline (reject) a parked inbound call.
     /// Used when `autoAccept: false` is set in RtcOptions; ends the ringing call.
+    /// While the SDK is recovering a lost connection this fails at once with `notConnected` and
+    /// is never sent, also not after the recovery: call it again once the session is back.
     public func declineStream() async throws {
+        // During a recovery: not connected, so this fails at once and is never sent
         guard let sig = signaling, isConnected else { throw BandwidthRTCError.notConnected }
         Logger.shared.info("declineStream called")
         try await sig.declineStream()
@@ -1047,8 +1846,13 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         // Handle incoming SDP offers, routed by peerType (see handleSdpOffer).
         await signaling.onEvent("sdpOffer") { [weak self] data in
             guard let self else { return }
+            // Counted from arrival, before the hop, until it has been answered or dropped (see
+            // GatewayOfferTracker); the session it arrived in decides whether it is answered
+            self.gatewayOffers.begin()
+            let session = self.lifecycle.currentSession
             Task {
-                await self.handleSdpOffer(data)
+                await self.handleSdpOffer(data, session: session)
+                self.gatewayOffers.end()
             }
         }
 
@@ -1064,6 +1868,21 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             }
 
             Logger.shared.debug("Ready event: endpoint=\(metadata.endpointId ?? "nil")")
+            // Nothing is reported for a session the application has left
+            guard !self.lifecycle.hasLeft(session: self.lifecycle.currentSession) else {
+                Logger.shared.debug("Ready after disconnect() - not passed to the application")
+                return
+            }
+            // A recovered session is the same session: its `ready` is not passed on
+            guard !self.lifecycle.isOnRecoveredSocket else {
+                Logger.shared.debug("Ready on a recovered session - not passed to the application")
+                return
+            }
+            // Once per session: a repeated `ready` changes nothing
+            guard self.lifecycle.claimReady() else {
+                Logger.shared.debug("Repeated ready on the same session - not passed to the application")
+                return
+            }
             self.onReady?(metadata)
         }
 
@@ -1079,16 +1898,11 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             let status = info?.statusCode
             let closeCode = info?.closeCode
             Logger.shared.warn("WebSocket closed (status=\(status.map(String.init) ?? "none"), closeCode=\(closeCode.map(String.init) ?? "none"))")
-            self.isConnected = false
-            self.hasActiveCall = false
-            self.reconnectState.setLastCloseStatusCode(status)
-            self.reconnectState.setLastCloseCode(closeCode)
-            // The peer connections are dead but are kept (along with the audio device and the
-            // retained published streams) until the next attempt resets them. handleSocketClosed
-            // decides whether that next attempt happens at all: an application-initiated
-            // disconnect or a fatal handshake status (403/409) skips straight to onDisconnected
-            // instead of reconnecting into a refusal that will only recur.
-            self.handleSocketClosed()
+            self.lastCloseStatus.set(status)
+            // The peer connections, the audio device and the published streams are kept; the
+            // lifecycle decides whether this starts a recovery, is part of one already running,
+            // or ends the session (a "do not retry" close code)
+            self.connectionLost(.socketClosed(closeCode: closeCode, statusCode: status))
         }
     }
 
@@ -1096,7 +1910,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// ICE restart on the publishing connection (the gateway owns ICE restart end-to-end - the
     /// SDK never initiates one itself); anything else, including a missing `peerType` for older
     /// gateways, is the existing subscribe renegotiation.
-    private func handleSdpOffer(_ data: Data) async {
+    private func handleSdpOffer(_ data: Data, session: Int) async {
         Logger.shared.debug(">>> SDP offer received (\(data.count) bytes)")
 
         guard hasActiveCall else {
@@ -1120,14 +1934,15 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         }
 
         if notification.peerType == "publish" {
-            await handlePublishSdpOffer(notification, pcManager: pcManager, sig: sig)
+            await handlePublishSdpOffer(notification, session: session, pcManager: pcManager, sig: sig)
         } else {
-            await handleSubscribeSdpOffer(notification, pcManager: pcManager, sig: sig)
+            await handleSubscribeSdpOffer(notification, session: session, pcManager: pcManager, sig: sig)
         }
     }
 
     private func handleSubscribeSdpOffer(
         _ notification: SDPOfferNotification,
+        session: Int,
         pcManager: any PeerConnectionManagerProtocol,
         sig: any SignalingClientProtocol
     ) async {
@@ -1143,6 +1958,12 @@ public final class BandwidthRTCClient: @unchecked Sendable {
                 metadata: notification.trackMetadata
             )
 
+            // An offer still being applied when the application called disconnect() is dropped:
+            // no answer is sent for a session the application has left
+            guard !lifecycle.hasLeft(session: session) else {
+                Logger.shared.debug("Subscribe SDP offer applied after disconnect() - not answered")
+                return
+            }
             try await sig.answerSdp(sdpAnswer: answerSdp, peerType: "subscribe")
 
             Logger.shared.debug("<<< Subscribe SDP answer sent (revision=\(notification.sdpRevision.map(String.init) ?? "auto"))")
@@ -1156,6 +1977,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// negotiations against the same peer connection.
     private func handlePublishSdpOffer(
         _ notification: SDPOfferNotification,
+        session: Int,
         pcManager: any PeerConnectionManagerProtocol,
         sig: any SignalingClientProtocol
     ) async {
@@ -1169,6 +1991,11 @@ public final class BandwidthRTCClient: @unchecked Sendable {
                 )
             }
 
+            // As for a subscribe offer: not answered for a session the application has left
+            guard !lifecycle.hasLeft(session: session) else {
+                Logger.shared.debug("Publish SDP offer applied after disconnect() - not answered")
+                return
+            }
             try await sig.answerSdp(sdpAnswer: answerSdp, peerType: "publish")
 
             Logger.shared.debug("<<< Publish SDP answer sent (revision=\(notification.sdpRevision.map(String.init) ?? "auto"))")

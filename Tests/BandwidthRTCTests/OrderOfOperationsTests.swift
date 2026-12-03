@@ -148,21 +148,23 @@ final class OrderOfOperationsTests: XCTestCase {
         XCTAssertEqual(calls[1].peerType, "subscribe")
     }
 
-    func testOnReadyFiredAfterSuccessfulConnect() async throws {
+    /// The gateway's `ready` after connect() returned reaches the application on a connected client.
+    func testOnReadyFiredOnTheGatewaysReadyAfterSuccessfulConnect() async throws {
         let sig = MockSignalingClient()
         let sut = makeSUT(signaling: sig)
 
-        var onReadyCalled = false
-        var onReadyCalledWhileConnected = false
+        let calledWhileConnected = LockedBox<Bool?>(nil)
         sut.onReady = { _ in
-            onReadyCalled = true
-            onReadyCalledWhileConnected = sut.isConnected
+            if calledWhileConnected.value == nil {
+                calledWhileConnected.value = sut.isConnected
+            }
         }
 
         try await sut.connect(authParams: validAuthParams)
+        sig.triggerEvent("ready", data: Data("{}".utf8))
 
-        XCTAssertTrue(onReadyCalled)
-        XCTAssertTrue(onReadyCalledWhileConnected, "onReady should fire after isConnected=true")
+        await waitFor("onReady") { calledWhileConnected.value != nil }
+        XCTAssertEqual(calledWhileConnected.value, true, "onReady should fire after isConnected=true")
     }
 
     // MARK: - Publish Ordering: ICE → addTracks → createOffer → offerSdp → applyAnswer
@@ -241,6 +243,11 @@ final class OrderOfOperationsTests: XCTestCase {
         let sig = MockSignalingClient()
         let sut = makeSUT(signaling: sig, pcManager: pcManager)
         try await sut.connect(authParams: validAuthParams)
+        let reported = LockedBox(0)
+        sut.onDisconnected = { _ in
+            reported.value += 1
+        }
+        let subscribeAnswersBefore = sig.answerSdpCalls.filter { $0.peerType == "subscribe" }.count
 
         // Simulate an SDP offer notification arriving
         let sdpOfferData = """
@@ -250,9 +257,11 @@ final class OrderOfOperationsTests: XCTestCase {
 
         try await Task.sleep(nanoseconds: 100_000_000)
 
-        // The mock threw, so no answerSdp should have been sent for the subscribe offer
-        // (the initial connect may have sent answerSdp calls, but not for this event)
+        // R-38: the rejected offer is not answered and nothing is reported to the application
         XCTAssertEqual(pcManager.handleSubscribeSdpOfferCallCount, 1)
+        XCTAssertEqual(sig.answerSdpCalls.filter { $0.peerType == "subscribe" }.count, subscribeAnswersBefore)
+        XCTAssertEqual(reported.value, 0)
+        XCTAssertTrue(sut.isConnected)
     }
 
     // MARK: - Subscribe SDP Offer Handling

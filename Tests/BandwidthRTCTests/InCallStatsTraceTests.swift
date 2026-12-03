@@ -214,14 +214,20 @@ final class InCallStatsTraceTests: XCTestCase {
         let sig = MockSignalingClient()
         let pcManager = MockPeerConnectionManager()
         let sut = makeSUT(sig: sig, pcManager: pcManager)
+        sut.recoveryClock = ManualRecoveryClock()
+        // The recovery stays in its first attempt while the test looks
+        sig.holdRecoverSession = true
         try await sut.connect(authParams: validAuthParams)
         startStream("call-1", on: pcManager)
 
         sig.triggerEvent("close")
-        await wait { self.capture.count(prefix: "Final in-call stats (session cleanup):") >= 1 }
+        await wait { self.capture.count(prefix: "Final in-call stats (connection lost):") >= 1 }
 
-        XCTAssertEqual(capture.count(prefix: "Final in-call stats (session cleanup):"), 1)
+        XCTAssertEqual(capture.count(prefix: "Final in-call stats (connection lost):"), 1)
         XCTAssertEqual(pcManager.getCallStatsCleanupCallCountArgs.last, 0)
+        XCTAssertEqual(pcManager.getCallStatsBeginPeerReplacementCallCountArgs.last, 0)
+        await sut.disconnect()
+        sig.releaseRecoverSession(with: .failure(BandwidthRTCError.webSocketDisconnected))
     }
 
     func testReadsNoFinalSnapshotWhenNoCallWasActive() async throws {
@@ -234,24 +240,23 @@ final class InCallStatsTraceTests: XCTestCase {
         XCTAssertEqual(capture.count(prefix: "Final in-call stats"), 0)
     }
 
-    func testEndsTheTraceBeforeAReconnectResetsThePeerConnectionsAndRestartsWithTheNextStream() async throws {
+    func testEndsTheTraceBeforeARecoveryReplacesThePeerConnectionsAndRestartsWithTheNextStream() async throws {
         let sig = MockSignalingClient()
         let pcManager = MockPeerConnectionManager()
         let sut = makeSUT(sig: sig, pcManager: pcManager)
-        sut.reconnectBaseDelay = 0.02
+        sut.recoveryClock = ManualRecoveryClock()
         try await sut.connect(authParams: validAuthParams)
         startStream("call-1", on: pcManager)
 
-        let retryableClose = (try? JSONEncoder().encode(WebSocketCloseInfo(closeCode: 1001))) ?? Data()
-        sig.triggerEvent("close", data: retryableClose)
-        // The injected manager is reset on the first connect too, so the reconnect is the second reset
-        await wait { pcManager.resetPeerConnectionsCallCount >= 2 }
+        sig.triggerEvent("close", data: closeData(closeCode: 1001))
+        await wait { pcManager.closeRetiredPeerConnectionsCallCount >= 1 && sut.lifecycle.currentState == .connected }
 
-        XCTAssertEqual(capture.count(prefix: "Final in-call stats (reconnect):"), 1)
-        // One read for each trace's final snapshot, both before the reset
-        XCTAssertEqual(pcManager.getCallStatsResetCallCountArgs, [1, 1])
+        XCTAssertEqual(capture.count(prefix: "Final in-call stats (connection lost):"), 1)
+        // One read for each trace's final snapshot, both before the replacement pair was built
+        XCTAssertEqual(pcManager.getCallStatsBeginPeerReplacementCallCountArgs, [0, 0])
 
-        // The old streams never fire unavailable; the new session's track starts the trace again
+        // The gateway did not bring "call-1" back (it had no track to present); the next call
+        // stream starts the trace again
         sut.inCallStatsTraceInterval = 0.05
         startStream("call-2", on: pcManager)
         await wait { self.capture.count(prefix: "In-call stats:") >= 2 }

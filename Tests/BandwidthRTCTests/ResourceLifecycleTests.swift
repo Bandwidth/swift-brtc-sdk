@@ -90,102 +90,46 @@ final class ResourceLifecycleTests: XCTestCase {
 
     // MARK: - Close Event Cleanup
 
-    func testCloseEventMarksDisconnectedAndRetainsManagerForReconnect() async throws {
+    // A close of an established session starts a recovery. What follows (the attempt loop, the
+    // end of the window, the terminal close codes, refused handshakes) is covered in Recovery/:
+    // the old "no close code tears down" and "1001 reconnects" tests are replaced by
+    // test_R01_... and test_R03_..., and the 403/409 close tests by test_R04_... (a status on the
+    // close of an established socket) and test_R51_/test_R52_ (refused recovery connects).
+
+    func testCloseEventStartsRecoveryAndKeepsTheManager() async throws {
         let sig = MockSignalingClient()
         let pcManager = MockPeerConnectionManager()
         let sut = makeSUT(signaling: sig, pcManager: pcManager)
+        sut.recoveryClock = ManualRecoveryClock()
+        sig.holdRecoverSession = true
         try await sut.connect(authParams: validAuthParams)
 
-        // 1001 (Going Away) is the one close code that reconnects instead of tearing down.
-        let data = try JSONEncoder().encode(WebSocketCloseInfo(closeCode: 1001))
-        sig.triggerEvent("close", data: data)
-        try await Task.sleep(nanoseconds: 50_000_000)
+        sig.triggerEvent("close", data: closeData(closeCode: 1001))
+        await waitFor("recoverSession sent") { sig.isRecoverSessionPending }
 
         XCTAssertFalse(sut.isConnected)
-        // The manager (and its retained published streams) is kept so the reconnect can
-        // reset its peer connections rather than build a whole new one.
+        XCTAssertEqual(sut.lifecycle.currentState, .recovering)
+        // The manager (and its retained published streams) is kept so the recovery can build the
+        // new peer pair on it rather than a whole new stack
         XCTAssertFalse(pcManager.cleanupCalled)
-        XCTAssertNotNil(sut.peerConnectionManager)
+        XCTAssertTrue(sut.peerConnectionManager === pcManager)
+        XCTAssertNotNil(sut.signaling)
+
+        sig.releaseRecoverSession(with: .success(sig.recoveredResult()))
+        // The client reads connected from the recovery's completion, just after the state is back
+        await waitFor("session back") { sut.lifecycle.currentState == .connected && sut.isConnected }
+        XCTAssertTrue(sut.isConnected)
+        XCTAssertFalse(pcManager.cleanupCalled)
+        await sut.disconnect()
     }
 
-
-    func testCloseEventWith409ReportsEndpointOccupied() async throws {
+    func testOperationsAfterATerminalCloseFail() async throws {
         let sig = MockSignalingClient()
         let sut = makeSUT(signaling: sig)
         try await sut.connect(authParams: validAuthParams)
 
-        var reported: BandwidthRTCError?
-        sut.onDisconnected = { reported = $0 }
-
-        // Another device already holds this endpoint.
-        let data = try JSONEncoder().encode(WebSocketCloseInfo(statusCode: 409))
-        sig.triggerEvent("close", data: data)
-        try await Task.sleep(nanoseconds: 50_000_000)
-
-        XCTAssertEqual(reported, .endpointOccupied)
-    }
-
-    func testCloseEventWith403ReportsInvalidToken() async throws {
-        let sig = MockSignalingClient()
-        let sut = makeSUT(signaling: sig)
-        try await sut.connect(authParams: validAuthParams)
-
-        var reported: BandwidthRTCError?
-        sut.onDisconnected = { reported = $0 }
-
-        let data = try JSONEncoder().encode(WebSocketCloseInfo(statusCode: 403))
-        sig.triggerEvent("close", data: data)
-        try await Task.sleep(nanoseconds: 50_000_000)
-
-        XCTAssertEqual(reported, .invalidToken)
-    }
-
-    func testCloseEventWithNoCloseCodeTearsDownWithoutRetrying() async throws {
-        let sig = MockSignalingClient()
-        let sut = makeSUT(signaling: sig)
-        try await sut.connect(authParams: validAuthParams)
-
-        var reported: BandwidthRTCError?
-        sut.onDisconnected = { reported = $0 }
-
-        // No close frame at all (e.g. a raw network drop) - like every code other than 1001,
-        // this is not retried; it reports immediately instead of looping into the same failure.
-        sig.triggerEvent("close")
-        try await Task.sleep(nanoseconds: 50_000_000)
-
-        XCTAssertEqual(reported, .nonRetryableClose(nil))
-        XCTAssertFalse(sut.isConnected)
-        XCTAssertNil(sut.peerConnectionManager)
-        XCTAssertEqual(sig.connectCalledCount, 1, "a non-retryable close must not be retried")
-    }
-
-    func testCloseEventWithGoingAwayReconnectsInsteadOfReportingImmediately() async throws {
-        let sig = MockSignalingClient()
-        let sut = makeSUT(signaling: sig)
-        // Long enough that the reconnect loop is still asleep on its first attempt when we assert.
-        sut.reconnectBaseDelay = 10
-        try await sut.connect(authParams: validAuthParams)
-
-        var reported: BandwidthRTCError?
-        sut.onDisconnected = { reported = $0 }
-
-        // 1001 (Going Away) is not a reason to give up - the SDK retries it first (see
-        // ReconnectTests) and only reports through onDisconnected if that fails.
-        let data = try JSONEncoder().encode(WebSocketCloseInfo(closeCode: 1001))
-        sig.triggerEvent("close", data: data)
-        try await Task.sleep(nanoseconds: 50_000_000)
-
-        XCTAssertNil(reported)
-        XCTAssertFalse(sut.isConnected)
-    }
-
-    func testOperationsAfterCloseEventFail() async throws {
-        let sig = MockSignalingClient()
-        let sut = makeSUT(signaling: sig)
-        try await sut.connect(authParams: validAuthParams)
-
-        sig.triggerEvent("close")
-        try await Task.sleep(nanoseconds: 50_000_000)
+        sig.triggerEvent("close", data: closeData(closeCode: 4401))
+        await waitFor("session ended") { sut.lifecycle.currentState == .idle && sut.peerConnectionManager == nil }
 
         await XCTAssertThrowsErrorAsync(try await sut.publish()) { error in
             XCTAssertEqual(error as? BandwidthRTCError, .notConnected)
@@ -334,14 +278,15 @@ final class ResourceLifecycleTests: XCTestCase {
         let sig = MockSignalingClient()
         let sut = makeSUT(signaling: sig)
 
-        var readyMetadata: ReadyMetadata?
-        sut.onReady = { metadata in readyMetadata = metadata }
+        let readyMetadata = LockedBox<ReadyMetadata?>(nil)
+        sut.onReady = { metadata in readyMetadata.value = metadata }
 
         try await sut.connect(authParams: validAuthParams)
+        // onReady comes from the gateway's ready notification
+        sig.triggerEvent("ready", data: Data("{\"endpointId\":\"mock-endpoint\"}".utf8))
 
-        // First onReady comes from connect() itself
-        XCTAssertNotNil(readyMetadata)
-        XCTAssertEqual(readyMetadata?.endpointId, "mock-endpoint")
+        await waitFor("onReady") { readyMetadata.value != nil }
+        XCTAssertEqual(readyMetadata.value?.endpointId, "mock-endpoint")
     }
 
     func testReadyEventWithJsonPayload() async throws {
@@ -352,7 +297,7 @@ final class ResourceLifecycleTests: XCTestCase {
         sut.onReady = { metadata in receivedMetadata = metadata }
 
         try await sut.connect(authParams: validAuthParams)
-        // Reset from connect's onReady call
+        // Only the gateway's ready notification counts
         receivedMetadata = nil
 
         // Simulate server sending a ready event
