@@ -218,6 +218,14 @@ final class OfferAfterHangupTests: XCTestCase {
     func test_R103_offerRightAfterAFirstConnectsAnswersIsAppliedAnsweredAndPresented() async throws {
         let sig = MockSignalingClient()
         let pcm = MockPeerConnectionManager()
+        // The setup's answer carries a subscribe offer, as the gateway's does: the SDK answers it
+        // with answerSdp(subscribe), the point at which the gateway sends its next offer
+        sig.setMediaPreferencesResult = SetMediaPreferencesResult(
+            endpointId: "ep",
+            deviceId: "dev",
+            publishSdpOffer: nil,
+            subscribeSdpOffer: SdpOffer(peerType: "subscribe", sdpOffer: "setup-subscribe-offer")
+        )
         let sut = BandwidthRTCClient(signaling: sig, peerConnectionManager: pcm, audioDevice: MockMixingAudioDevice())
         let seen = Seen()
         sut.onStreamAvailable = { stream in
