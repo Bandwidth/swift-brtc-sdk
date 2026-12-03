@@ -137,8 +137,10 @@ called again after a reconnection.
 | `onDtmfSent` | The thread that called `sendDtmf`, before it returns |
 | `getCallStats` completion | The main queue; the calling thread when there is no session |
 
-The main-queue callbacks and those of a terminal end are not ordered against each other while the
-application keeps the main queue busy.
+An `onReconnecting` still waiting on the main queue when the session ends for good is not
+delivered. While the application keeps the main queue busy, the callbacks of a completed
+reconnection still waiting there are not ordered against the terminal end of a later loss, and can
+arrive after its `onDisconnected`.
 
 `onStreamAvailable` can fire at any time, including just after `hangupConnection()`: present or
 hang up every stream. With CallKit, use `AudioProcessingOptions.manualAudioSessionActivation`. An

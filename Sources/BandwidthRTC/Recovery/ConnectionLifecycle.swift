@@ -127,6 +127,9 @@ final class ConnectionLifecycle: @unchecked Sendable {
     /// The session the application last called disconnect() in. That session delivers no further
     /// stream callbacks and no terminal error.
     private var leftSessionSerial: Int?
+    /// The session that last ended for good (see `beginEnding`). A recovery callback of that
+    /// session still waiting on the main queue is not delivered.
+    private var endedForGoodSessionSerial: Int?
     /// True while a session that cannot come back is being torn down (its streams are being
     /// reported ended): a connect() that would wait for the recovery's outcome is rejected at
     /// once, since nothing will release it.
@@ -295,6 +298,14 @@ final class ConnectionLifecycle: @unchecked Sendable {
         return leftSessionSerial == session
     }
 
+    /// Whether `session` has ended for good: its terminal end has begun. A queued
+    /// `onReconnecting` of that session is then not delivered.
+    func hasEndedForGood(session: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return endedForGoodSessionSerial == session
+    }
+
     /// connect() has set the session up: true, after `markConnected` has run under the lock.
     /// False when a loss after the setup reply has started a recovery meanwhile: connect() has
     /// then claimed the hand-over and settles with that recovery
@@ -431,6 +442,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
             return
         }
         ending = true
+        endedForGoodSessionSerial = sessionSerial
         let pending = waiters
         waiters.removeAll()
         lock.unlock()

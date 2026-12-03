@@ -140,10 +140,11 @@ private enum RecoveryAttemptOutcome {
 /// after the rest of the batch has been delivered; from another Task, some of the rest may come
 /// first.
 ///
-/// Known limit: the callbacks on the main queue and those of a terminal end, which are not on it,
-/// are not ordered against each other while the application keeps the main queue busy. If the
-/// main queue is blocked for the whole recovery window, the terminal `onStreamUnavailable` calls
-/// and `onDisconnected` can arrive before an `onReconnecting` that is still waiting there.
+/// An `onReconnecting` still waiting on the main queue when the session ends for good is not
+/// delivered. Known limit: while the application keeps the main queue busy, the callbacks of a
+/// completed recovery still waiting there are not ordered against the terminal end of a later
+/// loss (its `onStreamUnavailable` calls and `onDisconnected`, which are not on the main queue),
+/// and can arrive after it.
 public final class BandwidthRTCClient: @unchecked Sendable {
 
     // MARK: - Public Callbacks
@@ -1490,13 +1491,15 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// a loss while the previous `onReconnected` is in flight (from its recovery's completion
     /// point until it has returned): `reportReconnected` delivers that one right after it. The
     /// recovery does not wait for the delivery, so it may run once the first attempt has started.
-    /// Whether the application has left is checked as it is about to run.
+    /// Whether the application has left, or the session has ended for good (its terminal
+    /// `onDisconnected` may already have run while the main queue was busy), is checked as it is
+    /// about to run.
     private func reportReconnecting(session: Int) {
         guard lifecycle.claimReconnecting() else {
             return
         }
         DispatchQueue.main.async { [weak self] in
-            guard let self, !self.lifecycle.hasLeft(session: session) else {
+            guard let self, !self.lifecycle.hasLeft(session: session), !self.lifecycle.hasEndedForGood(session: session) else {
                 return
             }
             self.onReconnecting?()
