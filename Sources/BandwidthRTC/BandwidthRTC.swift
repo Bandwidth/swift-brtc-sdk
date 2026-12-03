@@ -123,7 +123,7 @@ private enum RecoveryAttemptOutcome {
 /// | `onStreamRecovered` | The main queue. |
 /// | `onReconnecting` | The main queue. |
 /// | `onReconnected` | The main queue. |
-/// | `onReady` | The signaling client's actor, a background thread. |
+/// | `onReady` | The signaling client's actor, a background thread; also when the session's first `ready` arrives on a recovery's connection. That one may come before `onReconnected`, which is on the main queue: their order is not fixed. |
 /// | `onDisconnected` | At a terminal end (`.reconnectFailed`, `.nonRetryableClose`): a background task of the SDK, never the main queue. `.publishFailed`: a background queue, after the recovery's other callbacks have run. |
 /// | `onRemoteDisconnected` | Never called (deprecated). |
 /// | `onLocalAudioLevel`, `onRemoteAudioLevel` | The main queue. |
@@ -161,9 +161,10 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// application to do; audio resumes through the same stream.
     public var onStreamRecovered: (@Sendable (StreamRecoveredEvent) -> Void)?
 
-    /// Called once per session, when the gateway reports the session ready (its `ready`
-    /// notification). Not called again for a second `ready` on the same session, nor for a
-    /// recovered session, which is the same session as before.
+    /// Called once per session, at the first `ready` notification the server sends for it, with
+    /// what that notification carries. That one may arrive on a recovery's connection, when the
+    /// session's first connection was lost before its `ready`. Not called again for a later
+    /// `ready` on the same session, also not after a recovery, which continues the same session.
     public var onReady: (@Sendable (ReadyMetadata) -> Void)?
 
     /// Called once when a lost connection starts a recovery: the SDK is reconnecting the session
@@ -389,6 +390,14 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// Connect to the BRTC platform using a JWT endpoint token. Called while the SDK is
     /// recovering a lost connection, it starts nothing new and returns (or throws) with the
     /// outcome of that recovery.
+    ///
+    /// When the connection closes while this call is setting the session up: before the server's
+    /// reply to the setup has reached the SDK, the call throws and nothing else happens; after
+    /// that reply, the session exists, so the SDK recovers it like any lost connection
+    /// (`onReconnecting`), and the call returns once the session is back or throws if it cannot be
+    /// recovered. A close with a code reserved for "do not come back" (4401, 4409) after that reply
+    /// ends the session as it does for an established one (`onDisconnected` with
+    /// `.nonRetryableClose`), and the call throws.
     public func connect(authParams: RtcAuthParams, options: RtcOptions? = nil) async throws {
         guard !isConnected else { throw BandwidthRTCError.alreadyConnected }
         // While a recovery is running, connect() starts nothing new: it settles with that outcome, returning once the session is back and
@@ -424,21 +433,38 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         self.authParams = authParams
         lastCloseStatus.set(nil)
 
+        let outcome: SetupOutcome
         do {
-            try await establishSession()
+            outcome = try await establishSession()
         } catch {
             lifecycle.connectFailed()
             throw error
         }
-        lifecycle.connectSucceeded()
+        if outcome == .handedOver {
+            // The connection was lost after the setup reply, and the loss started a recovery (or,
+            // for a reserved close, the end of the session). This call has stopped using the
+            // session; the recovery makes its first attempt once this call is waiting for its
+            // outcome, and the end tears the session down once this call has stopped.
+            Logger.shared.warn("Connection lost during connect(), after the setup reply - connect() settles with what that loss started")
+            try await lifecycle.waitForRecoveryOutcome(releasingConnect: true)
+        }
         networkMonitor.start { [weak self] event in
             self?.handleNetworkEvent(event)
         }
     }
 
+    /// How the application's connect() ended its setup, when it did not fail.
+    private enum SetupOutcome {
+        /// The session is set up and the client reads connected.
+        case connected
+        /// The connection was lost after the setup reply and a recovery has started: connect()
+        /// settles with that recovery's outcome.
+        case handedOver
+    }
+
     /// Open the websocket, (re)build the peer connections, and complete the initial SDP handshake.
     /// Used by the application's `connect()`.
-    private func establishSession() async throws {
+    private func establishSession() async throws -> SetupOutcome {
         guard let authParams else { throw BandwidthRTCError.notConnected }
 
         let sig = signalingClient()
@@ -446,6 +472,17 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         do {
             try await negotiateSession(sig: sig, authParams: authParams)
         } catch {
+            if lifecycle.isSetupAnswered {
+                // A closing socket fails the requests waiting for a reply and reports the close in
+                // one step of the signaling client. Any call into the client returns only after
+                // that step, so a close behind this failure has been decided before it is judged.
+                _ = await sig.isSocketOpen()
+            }
+            if lifecycle.claimConnectHandOver() {
+                // A loss after the setup reply started a recovery: the session and its socket are
+                // the recovery's now, and nothing is sent on it from here
+                return .handedOver
+            }
             // sig.connect() flips SignalingClient's own isConnected before any RPC exchange
             // happens, so a failure anywhere after that point would otherwise leave it
             // internally marked connected - poisoning every later attempt, whether another
@@ -455,6 +492,11 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             await sig.disconnect()
             throw error
         }
+        guard lifecycle.connectSucceeded(markConnected: { self.isConnected = true }) else {
+            // Lost after the setup reply, once the setup had finished: the recovery settles it
+            return .handedOver
+        }
+        return .connected
     }
 
     /// The injected signaling client, or a new one carrying this instance's `uniqueId`.
@@ -490,6 +532,12 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         // The server responds with endpointId, deviceId, publishSdpOffer, and subscribeSdpOffer.
         let autoAccept = options?.autoAccept ?? true
         let mediaResult = try await sig.setMediaPreferences(autoAccept: autoAccept)
+        // The setup reply has reached the SDK: from here on a lost connection starts a recovery,
+        // which connect() settles with. A close reported just before this point came after the
+        // reply was read, and is reported again now.
+        if let closeAfterTheReply = lifecycle.setupReplyReceived() {
+            connectionLost(closeAfterTheReply)
+        }
         Logger.shared.debug("setMediaPreferences result: endpoint=\(mediaResult.endpointId ?? "nil"), hasPublishOffer=\(mediaResult.publishSdpOffer != nil), hasSubscribeOffer=\(mediaResult.subscribeSdpOffer != nil), autoAccept=\(autoAccept)")
 
         // Answer BOTH initial SDP offers immediately (no tracks).
@@ -501,7 +549,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             sig: sig
         )
 
-        isConnected = true
+        // The client reads connected once connect() has finished (`establishSession`)
         hasActiveCall = true
         Logger.shared.info("Connected to BRTC (endpoint=\(mediaResult.endpointId ?? "unknown"))")
         startCallStatsTrace()
@@ -912,6 +960,18 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// Recovers the session: attempts one at a time, with the same device id and a rising attempt
     /// number, inside the recovery window. If none succeeded the session ends.
     private func runRecovery(generation gen: Int) async {
+        // Started by a loss during the application's connect(), after the setup reply: that
+        // connect() may still be using the session. Dropping the socket fails any request it is
+        // waiting on; the recovery then waits until connect() has stopped and is waiting for this
+        // recovery's outcome. connect() waits for nothing this task holds (only for replies on the
+        // dropped socket and for its own local steps), so the two cannot wait on each other.
+        if lifecycle.isConnectHandOverPending {
+            await signaling?.abandon()
+            await lifecycle.waitForConnectHandOver()
+            guard lifecycle.isCurrent(gen) else {
+                return
+            }
+        }
         let session = lifecycle.currentSession
         let recovery = lifecycle.currentRecovery
         let clock = recoveryClock
@@ -1456,6 +1516,13 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// waits for this task before building its session (stopRecoveryTask), and the lifecycle of
     /// that newer session is never reset by this one.
     private func endSessionForGood(_ error: BandwidthRTCError, generation gen: Int, session: Int) async {
+        // A reserved close during the application's connect(), after the setup reply: that
+        // connect() may still be using the session. As in runRecovery, the socket is dropped (any
+        // request connect() waits on fails) and the end waits until connect() has stopped.
+        if lifecycle.isConnectHandOverPending {
+            await signaling?.abandon()
+            await lifecycle.waitForConnectHandOver()
+        }
         // A connect() waiting for the recovery fails first, and one made during the teardown
         // fails at once: nothing will bring this session back to release it
         lifecycle.beginEnding(generation: gen)
@@ -1934,12 +2001,9 @@ public final class BandwidthRTCClient: @unchecked Sendable {
                 Logger.shared.debug("Ready after disconnect() - not passed to the application")
                 return
             }
-            // A recovered session is the same session: its `ready` is not passed on
-            guard !self.lifecycle.isOnRecoveredSocket else {
-                Logger.shared.debug("Ready on a recovered session - not passed to the application")
-                return
-            }
-            // Once per session: a repeated `ready` changes nothing
+            // Once per session, at the first `ready` the server sends for it, on whichever
+            // connection it arrives (a recovery's included, when the session's first connection
+            // was lost before its `ready`). A later one changes nothing.
             guard self.lifecycle.claimReady() else {
                 Logger.shared.debug("Repeated ready on the same session - not passed to the application")
                 return
