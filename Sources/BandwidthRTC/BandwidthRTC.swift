@@ -114,7 +114,32 @@ private enum RecoveryAttemptOutcome {
 /// let localStream = try await brtc.publish(audio: true)
 /// ```
 ///
-/// ```
+/// ## Where each callback is called
+///
+/// | Callback | Queue |
+/// |---|---|
+/// | `onStreamAvailable` | The main queue: for a new call, and for a call that became new during a recovery (announced after `onReconnected`). |
+/// | `onStreamUnavailable` | The main queue: for a call that ends, and for a call that did not come back from a recovery. At a terminal end (just before the terminal `onDisconnected`): a background task of the SDK, the same one as that `onDisconnected`. |
+/// | `onStreamRecovered` | The main queue. |
+/// | `onReconnecting` | The main queue. |
+/// | `onReconnected` | The main queue. |
+/// | `onReady` | The signaling client's actor, a background thread. |
+/// | `onDisconnected` | At a terminal end (`.reconnectFailed`, `.nonRetryableClose`): a background task of the SDK, never the main queue. `.publishFailed`: a background queue, after the recovery's other callbacks have run. |
+/// | `onRemoteDisconnected` | Never called (deprecated). |
+/// | `onLocalAudioLevel`, `onRemoteAudioLevel` | The main queue. |
+/// | `onDtmfSent` | The thread that called `sendDtmf`, before it returns. |
+/// | `getCallStats` completion | The main queue; on the calling thread, before it returns, when there is no session. |
+///
+/// A completed recovery reports on the main queue, in this order: `onStreamUnavailable` for each
+/// call that did not come back, `onStreamRecovered` for each that did, `onReconnected`, then
+/// `onStreamAvailable` for each call that became new during the recovery. The session is back
+/// before the first of them runs, so an action made inside any of them is sent. After
+/// `disconnect()` none of them is delivered, also when it was already waiting on the main queue.
+///
+/// Known limit: the callbacks on the main queue and those of a terminal end, which are not on it,
+/// are not ordered against each other while the application keeps the main queue busy. If the
+/// main queue is blocked for the whole recovery window, the terminal `onStreamUnavailable` calls
+/// and `onDisconnected` can arrive before an `onReconnecting` that is still waiting there.
 public final class BandwidthRTCClient: @unchecked Sendable {
 
     // MARK: - Public Callbacks
@@ -147,7 +172,8 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// one `onReconnected` (the session is back) or one terminal `onDisconnected` follows. While
     /// recovering, an action such as `hangupConnection()` or `publish()` fails at once with
     /// `notConnected`. Never called after `disconnect()`.
-    /// Called on one of the SDK's recovery tasks, a background task, never on the main queue.
+    /// Called on the main queue. It may run just after the first attempt has started; the session
+    /// is still recovering then, and the state it reads is the same.
     public var onReconnecting: (@Sendable () -> Void)?
 
     /// Called once when a recovery has completed and the session is back: after the
@@ -156,8 +182,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// Also called when no stream survived the outage, and when the gateway did not know recovery
     /// and the session was set up again on the same connection. Not called for a recovery that
     /// fails (that ends with `onDisconnected`), nor after `disconnect()`.
-    /// Called on one of the SDK's recovery tasks, like the `onStreamRecovered` calls before it: a
-    /// background task, never on the main queue.
+    /// Called on the main queue, like the `onStreamRecovered` calls before it.
     public var onReconnected: (@Sendable () -> Void)?
 
     /// Never called. It used to fire on a subscribe ICE disconnect, which is usually transient
@@ -915,7 +940,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         await endCallStatsTrace(reason: "connection lost")
         await endInCallStatsTrace(reason: "connection lost")
 
-        // Before the first attempt, and once per recovery the application hears of
+        // Queued before the first attempt, once per recovery the application hears of
         reportReconnecting(session: session)
 
         // The old socket is dropped without `leave`, so a later recoverSession can resume the session
@@ -1231,10 +1256,11 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// or a loss during the republish started the attempts again on a new task, which reports the
     /// recovery when one completes (nothing is reported here then).
     ///
-    /// Reported in this order, once per recovery: `onStreamUnavailable` for each stream held at
-    /// the loss that the gateway did not bring back, `onStreamRecovered` for each that it did,
-    /// `onReconnected`, then `onStreamAvailable` for each stream that became new during the
-    /// recovery.
+    /// Reported in this order, once per recovery, on the main queue (`deliverCompletion`):
+    /// `onStreamUnavailable` for each stream held at the loss that the gateway did not bring back,
+    /// `onStreamRecovered` for each that it did, `onReconnected`, then `onStreamAvailable` for each
+    /// stream that became new during the recovery, then a republish error. This task does not
+    /// wait for that delivery.
     private func completeRecovery(
         generation gen: Int,
         session: Int,
@@ -1334,8 +1360,26 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             recovered.append(StreamRecoveredEvent(streamId: streamId, stream: stream, trackIds: trackIds))
         }
 
-        // Once the application calls disconnect() (even from one of these callbacks) nothing more
-        // is reported; the streams are released quietly.
+        // Delivered on the main queue, like the ordinary stream callbacks, in one block so that
+        // the order holds. A stream new to the SDK that arrives (on the main queue) before that
+        // block runs is held, since onReconnected is in flight, and announced by the block.
+        // The capture list copies the values as they are now.
+        DispatchQueue.main.async { [weak self, ended, recovered, republishError] in
+            self?.deliverCompletion(session: session, ended: ended, recovered: recovered, republishError: republishError)
+        }
+        return true
+    }
+
+    /// The completion batch of a recovery, on the main queue. Whether the application has left is
+    /// checked as each callback is about to run: a disconnect() made after the completion point,
+    /// before this block ran or from inside one of its callbacks, suppresses everything still to
+    /// come, and the streams are released quietly.
+    private func deliverCompletion(
+        session: Int,
+        ended: [(streamId: String, emptyContainer: () -> Void)],
+        recovered: [StreamRecoveredEvent],
+        republishError: Error?
+    ) {
         for (streamId, emptyContainer) in ended {
             if !lifecycle.hasLeft(session: session) {
                 callStreamUnavailable(streamId)
@@ -1349,25 +1393,42 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         }
         reportReconnected(session: session)
         announceWaitingCallStreams(session: session)
-        if let republishError, !lifecycle.hasLeft(session: session) {
-            onDisconnected?(.publishFailed(republishError.localizedDescription))
-        }
-        return true
-    }
-
-    /// `onReconnecting`, once per recovery the application hears of. Not for a loss before the
-    /// previous recovery completed, which continues that recovery; and not yet for a loss while
-    /// the previous `onReconnected` is being delivered: `reportReconnected` delivers that one
-    /// right after it.
-    private func reportReconnecting(session: Int) {
-        guard lifecycle.claimReconnecting(), !lifecycle.hasLeft(session: session) else {
+        guard let republishError, !lifecycle.hasLeft(session: session) else {
             return
         }
-        onReconnecting?()
+        // onDisconnected is never called on the main queue (an application may wait on the main
+        // queue inside it), so the republish error goes to a background queue. It is queued only
+        // now, so it comes after the callbacks above.
+        let detail = republishError.localizedDescription
+        DispatchQueue.global().async { [weak self] in
+            guard let self, !self.lifecycle.hasLeft(session: session) else {
+                return
+            }
+            self.onDisconnected?(.publishFailed(detail))
+        }
+    }
+
+    /// `onReconnecting`, once per recovery the application hears of, on the main queue. Not for a
+    /// loss before the previous recovery completed, which continues that recovery; and not yet for
+    /// a loss while the previous `onReconnected` is in flight (from its recovery's completion
+    /// point until it has returned): `reportReconnected` delivers that one right after it. The
+    /// recovery does not wait for the delivery, so it may run once the first attempt has started.
+    /// Whether the application has left is checked as it is about to run.
+    private func reportReconnecting(session: Int) {
+        guard lifecycle.claimReconnecting() else {
+            return
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.lifecycle.hasLeft(session: session) else {
+                return
+            }
+            self.onReconnecting?()
+        }
     }
 
     /// `onReconnected` for the recovery that just completed, then the `onReconnecting` of a
-    /// recovery that started while the completion was being reported.
+    /// recovery that started while the completion was being reported. Called on the main queue,
+    /// from the completion batch.
     private func reportReconnected(session: Int) {
         if !lifecycle.hasLeft(session: session) {
             onReconnected?()

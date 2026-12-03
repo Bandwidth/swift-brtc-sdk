@@ -163,7 +163,8 @@ struct ConnectRecord: Equatable, CustomStringConvertible {
 }
 
 /// Records everything the SDK tells the application, plus the mocks' calls, in one ordered
-/// timeline. Thread-safe: callbacks arrive on the main queue and on the recovery task.
+/// timeline. Thread-safe: callbacks arrive on the main queue, on the recovery task (a terminal
+/// end) and on a background queue (a republish error).
 final class RecoveryEvents: @unchecked Sendable {
     private let lock = NSLock()
     private var entries: [String] = []

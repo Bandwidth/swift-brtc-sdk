@@ -89,11 +89,15 @@ final class RecoveryReconnectCallbacksTests: XCTestCase {
         XCTAssertEqual(h.connectAttempts, [nil, 1, 2, 3, 4])
         XCTAssertEqual(h.reconnectingCount, 1, "once for the loss, not once per attempt or per further loss")
         XCTAssertEqual(h.appCallbacks(since: lossIndex), ["reconnecting", "SR:call-1", "reconnected"])
+        // onReconnecting is queued on the main queue as the recovery starts, and the recovery does
+        // not wait for it, so it may run once the first attempt has started. It has run before the
+        // attempt that rebuilds the peers closes the previous ones: that rebuild waits for the main
+        // queue to run what was queued before it.
         let timeline = h.events.timeline
         XCTAssertLessThan(
             timeline.firstIndex(of: "reconnecting") ?? Int.max,
-            timeline.firstIndex(of: "sig:connect(1)") ?? -1,
-            "when the recovery starts, before its first attempt"
+            timeline.firstIndex(of: "pc:closeRetiredPeerConnections") ?? -1,
+            "when the recovery starts, before the peers are rebuilt"
         )
     }
 

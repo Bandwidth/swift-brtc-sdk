@@ -226,6 +226,9 @@ final class RecoveryCallbackQueueTests: XCTestCase {
         }
 
         h.loseConnection()
+        // The window does not move until the test moves the clock: onReconnecting is delivered
+        // first, so the order below does not depend on when the main queue runs it
+        await waitFor("onReconnecting") { h.events.timeline.contains("reconnecting") }
         let ended = await h.advanceUntilTheSessionEnds()
         XCTAssertTrue(ended)
 
