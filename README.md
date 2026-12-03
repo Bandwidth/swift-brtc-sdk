@@ -106,8 +106,31 @@ class CallService {
 The session reconnects (`onReconnecting`, then `onReconnected`) and a stream is recovered
 (`onStreamRecovered`). At the end of a reconnection the callbacks come in this order: the
 `onStreamUnavailable` / `onStreamRecovered` calls, then `onReconnected`, then the
-`onStreamAvailable` of any call offered while reconnecting. `onReconnecting` and `onReconnected`
-are called on a background task, never on the main queue.
+`onStreamAvailable` of any call offered while reconnecting. These callbacks of a completed
+reconnection, and `onReconnecting`, are called on the main queue. After `disconnect()` none of
+them is delivered.
+
+`onReady` is called once per session, at the first `ready` the gateway sends for it; it is not
+called again after a reconnection.
+
+### Where each callback is called
+
+| Callback | Queue |
+|---|---|
+| `onStreamAvailable` | The main queue |
+| `onStreamUnavailable` | The main queue; at a terminal end, the SDK's background task that then calls `onDisconnected` |
+| `onStreamRecovered` | The main queue |
+| `onReconnecting` | The main queue |
+| `onReconnected` | The main queue |
+| `onReady` | A background thread. When the session's first `ready` comes during a reconnection, `onReady` may come before or after `onReconnected` |
+| `onDisconnected` | `.reconnectFailed` and `.nonRetryableClose`: a background task, never the main queue. `.publishFailed`: a background queue, after the reconnection's other callbacks |
+| `onRemoteDisconnected` | Never called (deprecated) |
+| `onLocalAudioLevel`, `onRemoteAudioLevel` | The main queue |
+| `onDtmfSent` | The thread that called `sendDtmf`, before it returns |
+| `getCallStats` completion | The main queue; the calling thread when there is no session |
+
+The main-queue callbacks and those of a terminal end are not ordered against each other while the
+application keeps the main queue busy.
 
 `onStreamAvailable` can fire at any time, including just after `hangupConnection()`: present or
 hang up every stream. With CallKit, use `AudioProcessingOptions.manualAudioSessionActivation`. An
