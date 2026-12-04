@@ -199,6 +199,7 @@ final class MockPeerConnectionManager: @unchecked Sendable, PeerConnectionManage
     var handlePublishSdpOfferCallCount = 0
     var handlePublishSdpOfferRevisionArg: Int? = nil
     var removeLocalTracksCallCount = 0
+    var createPublishOfferCallCount = 0
 
     // MARK: - WebRTC factory for creating stub objects
 
@@ -319,6 +320,7 @@ final class MockPeerConnectionManager: @unchecked Sendable, PeerConnectionManage
     }
 
     func createPublishOffer() async throws -> String {
+        createPublishOfferCallCount += 1
         if holdCreatePublishOffer {
             holdCreatePublishOffer = false
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in

@@ -410,6 +410,38 @@ final class FacadeLoopbackTests: XCTestCase {
         XCTAssertNotEqual(current.signalingState, .closed)
     }
 
+    /// The number of `m=audio` sections in an SDP.
+    private func audioSectionCount(_ sdp: String) -> Int {
+        return sdp.components(separatedBy: CharacterSet.newlines).filter { $0.hasPrefix("m=audio") }.count
+    }
+
+    /// R-117 f on the real manager: a publish that fails before its offer goes out leaves the
+    /// publishing peer as it was. Replays what such a publish does to an answered publishing
+    /// peer: its track is added, then taken back when the offer is not sent, and the
+    /// application's retry adds a track. The retry's offer has exactly one audio section, the
+    /// one the gateway's publish offer set up.
+    func test_R117f_publishTakenBackBeforeItsOfferLeavesTheNextPublishWithOneAudioSection() async throws {
+        let manager = PeerConnectionManager(options: nil, audioDevice: nil)
+        defer {
+            manager.cleanup()
+        }
+        try manager.resetPeerConnections()
+        let gateway = try makeGatewayPublishSide()
+        let gatewayOffer = try await makeOffer(from: gateway)
+        let answer = try await manager.answerInitialOffer(sdpOffer: gatewayOffer.sdp, pcType: .publish)
+        try await apply(RTCSessionDescription(type: .answer, sdp: answer), to: gateway, local: false)
+
+        // A publish that fails before its offer goes out: its track is taken back
+        let failed = manager.addLocalTracks(audio: true)
+        XCTAssertTrue(manager.removeLocalTracks(streamId: failed.streamId))
+
+        // The application's retry
+        let retried = manager.addLocalTracks(audio: true)
+        let offer = try await manager.createPublishOffer()
+        XCTAssertEqual(audioSectionCount(offer), 1, "the retry's offer has one audio section:\n\(offer)")
+        XCTAssertEqual(manager.publishedStreamIds(), [retried.streamId])
+    }
+
     /// R-26 on the real manager: caller details given with the initial subscribe offer (the
     /// setMediaPreferences or recoverSession answer) reach the stream it reports, listed by track
     /// id or by stream id.

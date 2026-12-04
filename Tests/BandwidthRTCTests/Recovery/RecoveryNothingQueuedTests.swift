@@ -235,13 +235,15 @@ final class RecoveryNothingQueuedTests: XCTestCase {
     /// connect() has returned (before the session's first `ready`), and the application's
     /// publish() has passed its check and is waiting for the publish peer when the connection is
     /// lost. The recovery connects again and sends recoverSession. When the publish then goes on,
-    /// its offer is not sent on the recovery's connection: publish() fails with `.notConnected`,
-    /// its local capture is stopped, and nothing but the recovery's own requests goes out until
+    /// it stops before any step on a peer: publish() fails with `.notConnected`, no track is
+    /// added and no offer is made, and nothing but the recovery's own requests goes out until
     /// the recovery has completed (R-117 f, R-14 b).
     func test_R117f_R14b_publishInFlightAcrossTheLossIsNeverSentOnTheRecoveryConnection() async throws {
         let h = RecoveryHarness()
         try await h.connect()
         XCTAssertEqual(h.events.readyCount, 0, "connect() returned before the session's ready")
+        let tracksAddedBefore = h.pcm.addLocalTracksCallCount
+        let offersMadeBefore = h.pcm.createPublishOfferCallCount
         h.pcm.holdPublishIce = true
         let outcome = LockedBox<Result<RtcStream, Error>?>(nil)
         let sut = h.sut
@@ -273,8 +275,10 @@ final class RecoveryNothingQueuedTests: XCTestCase {
             XCTFail("publish() never settled")
         }
         XCTAssertEqual(h.sig.offerSdpCallCount, 0, "no offerSdp written on the recovery connection")
-        XCTAssertEqual(h.sig.refusedApplicationRequests, ["offerSdp(publish)"])
-        XCTAssertEqual(h.pcm.publishedStreamIds(), [], "its local capture is stopped")
+        XCTAssertEqual(h.sig.refusedApplicationRequests, [], "it stops before its offer is made")
+        XCTAssertEqual(h.pcm.addLocalTracksCallCount, tracksAddedBefore, "no track added to any peer")
+        XCTAssertEqual(h.pcm.createPublishOfferCallCount, offersMadeBefore, "no offer made")
+        XCTAssertEqual(h.pcm.publishedStreamIds(), [], "no local capture left")
 
         h.sig.releaseRecoverSession(with: .success(RecoveryHarness.recoveredResult()))
         await waitFor("session back") { h.state == .connected }
@@ -287,12 +291,16 @@ final class RecoveryNothingQueuedTests: XCTestCase {
         XCTAssertEqual(h.pcm.publishedStreamIds(), [published.streamId])
     }
 
-    /// publish() is still waiting for the publish peer when the whole recovery has completed. Its
-    /// offer started on the connection that was lost: it is never sent, also not after the
-    /// recovery, and publish() fails with `.notConnected` (R-117 f).
+    /// publish() is still waiting for the publish peer when the whole recovery has completed, so
+    /// the peer it was waiting for is the rebuilt one. It started on the connection that was
+    /// lost: it stops before any step on a peer and fails with `.notConnected`, with no track
+    /// added to the rebuilt peer and no offer made. The next publish() goes out at once and is the
+    /// only one published (R-117 f).
     func test_R117f_publishWaitingThroughTheWholeRecoveryIsNeverSent() async throws {
         let h = RecoveryHarness()
         try await h.connect()
+        let tracksAddedBefore = h.pcm.addLocalTracksCallCount
+        let offersMadeBefore = h.pcm.createPublishOfferCallCount
         h.pcm.holdPublishIce = true
         let outcome = LockedBox<Result<RtcStream, Error>?>(nil)
         let sut = h.sut
@@ -318,18 +326,28 @@ final class RecoveryNothingQueuedTests: XCTestCase {
             XCTAssertEqual(error as? BandwidthRTCError, .notConnected)
         }
         XCTAssertEqual(h.sig.offerSdpCallCount, 0, "never sent, also not after the recovery")
-        XCTAssertEqual(h.sig.refusedApplicationRequests, ["offerSdp(publish)"])
-        XCTAssertEqual(h.pcm.publishedStreamIds(), [], "its local capture is stopped")
+        XCTAssertEqual(h.sig.refusedApplicationRequests, [], "it stops before its offer is made")
+        XCTAssertEqual(h.pcm.addLocalTracksCallCount, tracksAddedBefore, "no track added to the rebuilt peer")
+        XCTAssertEqual(h.pcm.createPublishOfferCallCount, offersMadeBefore, "no offer made")
+        XCTAssertEqual(h.pcm.removeLocalTracksCallCount, 0, "nothing to take back")
+        XCTAssertEqual(h.pcm.publishedStreamIds(), [], "no local capture left")
+
+        // The application's retry goes out at once and is the only stream published
+        let published = try await h.sut.publish(audio: true)
+        XCTAssertEqual(h.sig.offerSdpCallCount, 1)
+        XCTAssertEqual(h.pcm.addLocalTracksCallCount, tracksAddedBefore + 1)
+        XCTAssertEqual(h.pcm.publishedStreamIds(), [published.streamId])
     }
 
     /// unpublish() is still waiting for the publish peer when the whole recovery has completed:
-    /// its offer is never sent, and the stream ends locally, as for an unpublish made while not
-    /// connected (R-117 f).
+    /// it stops before its offer is made, and the stream ends locally, as for an unpublish made
+    /// while not connected (R-117 f).
     func test_R117f_unpublishWaitingThroughTheWholeRecoveryEndsLocallyAndIsNeverSent() async throws {
         let h = RecoveryHarness()
         try await h.connect()
         let published = try await h.sut.publish(audio: true)
         XCTAssertEqual(h.sig.offerSdpCallCount, 1)
+        let offersMadeBefore = h.pcm.createPublishOfferCallCount
         h.pcm.holdPublishIce = true
         let outcome = LockedBox<Result<Void, Error>?>(nil)
         let sut = h.sut
@@ -353,7 +371,8 @@ final class RecoveryNothingQueuedTests: XCTestCase {
             XCTFail("unpublish() threw \(error); it ends locally")
         }
         XCTAssertEqual(h.sig.offerSdpCallCount, 1, "the unpublish offer is never sent")
-        XCTAssertEqual(h.sig.refusedApplicationRequests, ["offerSdp(publish)"])
+        XCTAssertEqual(h.sig.refusedApplicationRequests, [], "it stops before its offer is made")
+        XCTAssertEqual(h.pcm.createPublishOfferCallCount, offersMadeBefore, "no offer made on the rebuilt peer")
         XCTAssertEqual(h.pcm.publishedStreamIds(), [], "the stream is no longer published")
     }
 
