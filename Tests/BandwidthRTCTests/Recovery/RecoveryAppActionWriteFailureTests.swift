@@ -79,6 +79,10 @@ final class RecoveryAppActionWriteFailureTests: XCTestCase {
             if let result = Self.result(for: method) {
                 inner.enqueue(.string("{\"jsonrpc\":\"2.0\",\"id\":\"\(id)\",\"result\":\(result)}"))
             }
+            if method == "setMediaPreferences" {
+                // The gateway sends the session's ready once the setup is answered
+                inner.enqueue(.string("{\"jsonrpc\":\"2.0\",\"method\":\"ready\",\"params\":{}}"))
+            }
         }
 
         func resume() {

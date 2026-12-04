@@ -829,6 +829,23 @@ func closeData(closeCode: Int? = nil, statusCode: Int? = nil) -> Data {
     return (try? JSONEncoder().encode(WebSocketCloseInfo(statusCode: statusCode, closeCode: closeCode))) ?? Data()
 }
 
+/// connect() on a client whose mock gateway sends no `ready` by itself: once the setup has
+/// finished, the gateway's `ready` arrives carrying `ready`, and this returns once connect() has.
+func connectThenReady(
+    _ sut: BandwidthRTCClient,
+    _ sig: MockSignalingClient,
+    authParams: RtcAuthParams,
+    ready: Data = Data("{}".utf8)
+) async throws {
+    sig.readyAfterSetup = nil
+    let connect = Task {
+        try await sut.connect(authParams: authParams)
+    }
+    _ = await eventually { sut.isConnected }
+    sig.triggerEvent("ready", data: ready)
+    try await connect.value
+}
+
 /// Polls `condition` until it holds. The real-time `timeout` only bounds how long a failing test
 /// takes to report; a passing one returns as soon as the condition holds.
 func eventually(timeout: TimeInterval = 10, _ condition: () -> Bool) async -> Bool {

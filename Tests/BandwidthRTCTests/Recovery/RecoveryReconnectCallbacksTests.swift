@@ -154,6 +154,7 @@ final class RecoveryReconnectCallbacksTests: XCTestCase {
         h.gatewayRestores([RestoredStream(streamId: "call-1", trackId: "track-1-recovered", mid: "0")])
 
         let lossIndex = h.events.timeline.count
+        let readyBefore = h.events.readyCount
         h.loseConnection()
         await waitFor("session back") { h.state == .connected && h.reconnectedCount == 1 }
         let more = await eventually(timeout: 0.3) { h.reconnectedCount > 1 }
@@ -161,7 +162,7 @@ final class RecoveryReconnectCallbacksTests: XCTestCase {
         XCTAssertFalse(more, "once")
         XCTAssertEqual(h.appCallbacks(since: lossIndex), ["reconnecting", "SR:call-1", "reconnected"])
         XCTAssertEqual(h.events.recovered.first?.stream, original)
-        XCTAssertEqual(h.events.readyCount, 0, "no ready for the recovered session")
+        XCTAssertEqual(h.events.readyCount, readyBefore, "no ready for the recovered session")
     }
 
     /// (b) In calls of which none survives (R-105): the held streams end and the session is back.

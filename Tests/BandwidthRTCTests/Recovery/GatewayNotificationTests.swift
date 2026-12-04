@@ -56,12 +56,18 @@ final class GatewayNotificationTests: XCTestCase {
     func test_R113_onReadyFiresAtTheGatewaysReadyNotWhenConnectReturns() async throws {
         let h = RecoveryHarness()
         let received = recordReadyMetadata(h)
-
-        try await h.connect()
-        XCTAssertEqual(h.events.readyCount, 0, "not when setMediaPreferences is answered, not when connect() returns")
+        h.sig.readyAfterSetup = nil
+        let sut = h.sut
+        let authParams = h.authParams
+        let connect = Task {
+            try await sut.connect(authParams: authParams)
+        }
+        await waitFor("the setup finished") { sut.isConnected }
+        XCTAssertEqual(h.events.readyCount, 0, "not when setMediaPreferences is answered, not when the setup has finished")
 
         h.sig.triggerEvent("ready", data: gatewayReady)
         await waitFor("onReady") { h.events.readyCount == 1 }
+        try await connect.value
 
         // It carries what the gateway's ready carries
         let metadata = try XCTUnwrap(received.value.first)
@@ -78,6 +84,7 @@ final class GatewayNotificationTests: XCTestCase {
         let h = RecoveryHarness()
         let received = recordReadyMetadata(h)
         let sig = h.sig
+        sig.readyAfterSetup = nil
         let record = sig.onCall
         let ready = gatewayReady
         let sent = LockedBox(false)
@@ -103,8 +110,7 @@ final class GatewayNotificationTests: XCTestCase {
     /// session's gateway `ready` fires it once more.
     func test_R113_onReadyOncePerSession() async throws {
         let h = RecoveryHarness()
-        try await h.connect()
-        h.sig.triggerEvent("ready", data: gatewayReady)
+        try await connectThenReady(h.sut, h.sig, authParams: h.authParams, ready: gatewayReady)
         await waitFor("first session's onReady") { h.events.readyCount == 1 }
 
         await h.sut.disconnect()
@@ -112,11 +118,17 @@ final class GatewayNotificationTests: XCTestCase {
         // The teardown dropped the injected mocks
         h.sut.signaling = h.sig
         h.sut.peerConnectionManager = h.pcm
-        try await h.connect()
-        XCTAssertEqual(h.events.readyCount, 1, "nothing when the second connect() returns")
+        let sut = h.sut
+        let authParams = h.authParams
+        let connect = Task {
+            try await sut.connect(authParams: authParams)
+        }
+        await waitFor("the second setup finished") { sut.isConnected }
+        XCTAssertEqual(h.events.readyCount, 1, "nothing when the second setup has finished")
 
         h.sig.triggerEvent("ready", data: gatewayReady)
         await waitFor("second session's onReady") { h.events.readyCount == 2 }
+        try await connect.value
         let more = await happensWithin(0.3) { h.events.readyCount > 2 }
         XCTAssertFalse(more)
     }

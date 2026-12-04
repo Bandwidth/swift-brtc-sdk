@@ -80,6 +80,7 @@ final class RecoveryConnectWriteFailureTests: XCTestCase {
             inner.send(message, completionHandler: completionHandler)
             if method == "setMediaPreferences", let id = object["id"] as? String {
                 inner.enqueue(.string(Self.setupReply(id: id)))
+                inner.enqueue(.string("{\"jsonrpc\":\"2.0\",\"method\":\"ready\",\"params\":{}}"))
             }
         }
 

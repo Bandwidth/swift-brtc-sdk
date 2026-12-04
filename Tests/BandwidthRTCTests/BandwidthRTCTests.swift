@@ -107,8 +107,7 @@ final class BandwidthRTCTests: XCTestCase {
         sut.onReady = { metadata in
             receivedMetadata.value = metadata
         }
-        try await sut.connect(authParams: validAuthParams)
-        sig.triggerEvent("ready", data: Data("{\"endpointId\":\"ep-xyz\",\"deviceId\":\"dev-abc\"}".utf8))
+        try await connectThenReady(sut, sig, authParams: validAuthParams, ready: Data("{\"endpointId\":\"ep-xyz\",\"deviceId\":\"dev-abc\"}".utf8))
 
         await waitFor("onReady") { receivedMetadata.value?.endpointId == "ep-xyz" }
         XCTAssertEqual(receivedMetadata.value?.deviceId, "dev-abc")

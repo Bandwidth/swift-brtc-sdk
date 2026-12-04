@@ -219,10 +219,9 @@ final class ConcurrencyTests: XCTestCase {
         let pcManager = MockPeerConnectionManager()
         let sut = makeSUT(signaling: sig, pcManager: pcManager)
         sut.recoveryClock = ManualRecoveryClock()
-        try await sut.connect(authParams: validAuthParams)
-
         let readyCount = LockedBox(0)
         sut.onReady = { _ in readyCount.value += 1 }
+        try await sut.connect(authParams: validAuthParams)
 
         // Fire ready then close in quick succession
         sig.triggerEvent("ready", data: "{}".data(using: .utf8)!)

@@ -160,8 +160,7 @@ final class OrderOfOperationsTests: XCTestCase {
             }
         }
 
-        try await sut.connect(authParams: validAuthParams)
-        sig.triggerEvent("ready", data: Data("{}".utf8))
+        try await connectThenReady(sut, sig, authParams: validAuthParams)
 
         await waitFor("onReady") { calledWhileConnected.value != nil }
         XCTAssertEqual(calledWhileConnected.value, true, "onReady should fire after isConnected=true")

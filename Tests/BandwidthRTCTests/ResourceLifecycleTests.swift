@@ -281,9 +281,8 @@ final class ResourceLifecycleTests: XCTestCase {
         let readyMetadata = LockedBox<ReadyMetadata?>(nil)
         sut.onReady = { metadata in readyMetadata.value = metadata }
 
-        try await sut.connect(authParams: validAuthParams)
         // onReady comes from the gateway's ready notification
-        sig.triggerEvent("ready", data: Data("{\"endpointId\":\"mock-endpoint\"}".utf8))
+        try await connectThenReady(sut, sig, authParams: validAuthParams, ready: Data("{\"endpointId\":\"mock-endpoint\"}".utf8))
 
         await waitFor("onReady") { readyMetadata.value != nil }
         XCTAssertEqual(readyMetadata.value?.endpointId, "mock-endpoint")
@@ -296,15 +295,11 @@ final class ResourceLifecycleTests: XCTestCase {
         var receivedMetadata: ReadyMetadata?
         sut.onReady = { metadata in receivedMetadata = metadata }
 
-        try await sut.connect(authParams: validAuthParams)
-        // Only the gateway's ready notification counts
-        receivedMetadata = nil
-
         // Simulate server sending a ready event
         let jsonData = """
         {"endpointId": "ep-from-event", "deviceId": "dev-from-event"}
         """.data(using: .utf8)!
-        sig.triggerEvent("ready", data: jsonData)
+        try await connectThenReady(sut, sig, authParams: validAuthParams, ready: jsonData)
 
         try await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertEqual(receivedMetadata?.endpointId, "ep-from-event")
@@ -317,10 +312,7 @@ final class ResourceLifecycleTests: XCTestCase {
         var receivedMetadata: ReadyMetadata?
         sut.onReady = { metadata in receivedMetadata = metadata }
 
-        try await sut.connect(authParams: validAuthParams)
-        receivedMetadata = nil
-
-        sig.triggerEvent("ready", data: Data())
+        try await connectThenReady(sut, sig, authParams: validAuthParams, ready: Data())
         try await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertNotNil(receivedMetadata)
     }

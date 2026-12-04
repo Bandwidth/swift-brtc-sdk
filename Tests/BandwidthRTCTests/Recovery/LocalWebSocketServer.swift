@@ -302,6 +302,10 @@ final class LocalWebSocketServer: @unchecked Sendable {
             return
         }
         send(connection, opcode: 0x1, payload: Array(data))
+        // The gateway sends the session's ready once the setup is answered
+        if method == "setMediaPreferences" {
+            send(connection, opcode: 0x1, payload: Array("{\"jsonrpc\":\"2.0\",\"method\":\"ready\",\"params\":{}}".utf8))
+        }
     }
 
     /// Sends one unmasked frame (a server never masks).

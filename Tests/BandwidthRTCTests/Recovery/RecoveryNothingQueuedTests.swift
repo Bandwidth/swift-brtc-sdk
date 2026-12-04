@@ -241,7 +241,6 @@ final class RecoveryNothingQueuedTests: XCTestCase {
     func test_R117f_R14b_publishInFlightAcrossTheLossIsNeverSentOnTheRecoveryConnection() async throws {
         let h = RecoveryHarness()
         try await h.connect()
-        XCTAssertEqual(h.events.readyCount, 0, "connect() returned before the session's ready")
         let tracksAddedBefore = h.pcm.addLocalTracksCallCount
         let offersMadeBefore = h.pcm.createPublishOfferCallCount
         h.pcm.holdPublishIce = true

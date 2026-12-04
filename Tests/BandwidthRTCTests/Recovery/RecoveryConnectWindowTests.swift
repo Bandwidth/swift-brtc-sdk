@@ -263,14 +263,20 @@ final class RecoveryConnectWindowTests: XCTestCase {
 
     // MARK: - R-113 (b) and R-108: onReady across a recovery
 
-    /// `connect()` returned and the session's `ready` has not arrived yet when the connection is
-    /// lost. The server sends `ready` on the recovery's connection: that one reaches the
+    /// The setup has finished and the session's `ready` has not arrived yet when the connection
+    /// is lost. The server sends `ready` on the recovery's connection: that one reaches the
     /// application, once, with what it carries. A later one does not.
     func test_R113b_readyOnTheRecoveryConnectionIsTheSessionsOneOnReadyWhenNoneCameBefore() async throws {
         let h = RecoveryHarness()
         h.recordReconnectCallbacks()
         let received = recordReadyMetadata(h)
-        try await h.connect()
+        h.sig.readyAfterSetup = nil
+        let sut = h.sut
+        let authParams = h.authParams
+        let connect = Task {
+            try await sut.connect(authParams: authParams)
+        }
+        await waitFor("the setup finished") { sut.isConnected }
         XCTAssertEqual(h.events.readyCount, 0)
         h.sig.holdRecoverSession = true
 
@@ -286,6 +292,7 @@ final class RecoveryConnectWindowTests: XCTestCase {
         XCTAssertFalse(again, "once per session")
         XCTAssertEqual(received.value.map { $0.endpointId }, ["ep-recovery"], "what the recovery connection's ready carries")
         XCTAssertEqual(h.events.errors, [])
+        try await connect.value
     }
 
     /// The connection is lost inside `connect()`, after the setup reply and before the session's
@@ -295,6 +302,7 @@ final class RecoveryConnectWindowTests: XCTestCase {
         let h = RecoveryHarness()
         h.recordReconnectCallbacks()
         let received = recordReadyMetadata(h)
+        h.sig.readyAfterSetup = nil
         h.sig.holdRecoverSession = true
 
         let outcome = await closeDuringTheSetupAnswers(h)
@@ -323,6 +331,7 @@ final class RecoveryConnectWindowTests: XCTestCase {
         let h = RecoveryHarness()
         h.recordReconnectCallbacks()
         let received = recordReadyMetadata(h)
+        h.sig.readyAfterSetup = firstReady
         try await h.connect()
         h.sig.triggerEvent("ready", data: firstReady)
         await waitFor("the session's onReady") { h.events.readyCount == 1 }

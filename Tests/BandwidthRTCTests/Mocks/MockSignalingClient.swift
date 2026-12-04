@@ -25,6 +25,9 @@ final class MockSignalingClient: @unchecked Sendable, SignalingClientProtocol {
         subscribeSdpOffer: nil
     )
     var offerSdpResult = OfferSdpResult(sdpAnswer: "mock-sdp-answer")
+    /// The gateway's `ready` for the session, delivered as setMediaPreferences answers (just
+    /// before its result returns). nil: no `ready` comes by itself; the test triggers it.
+    var readyAfterSetup: Data? = Data("{}".utf8)
     var requestOutboundResult = OutboundConnectionResult(accepted: true)
     var hangupResult = HangupResult(result: "ok")
 
@@ -442,12 +445,16 @@ final class MockSignalingClient: @unchecked Sendable, SignalingClientProtocol {
         let result = setMediaPreferencesResult
         let delay = setMediaPreferencesDelayMs
         let callLog = onCall
+        let ready = readyAfterSetup
         lock.unlock()
         callLog?("setMediaPreferences")
         if delay > 0 {
             try? await Task.sleep(nanoseconds: delay * 1_000_000)
         }
         if let error { throw error }
+        if let ready {
+            triggerEvent("ready", data: ready)
+        }
         return result
     }
 
