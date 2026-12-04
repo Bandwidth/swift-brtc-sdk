@@ -1,8 +1,10 @@
 import XCTest
 @testable import BandwidthRTC
 
-/// A `publish()` still in progress when the application calls `disconnect()` fails with
-/// `publishFailed` and a message saying so, at every step it can be in. A `publish()` interrupted
+/// A `publish()` that meets the media the application's own `disconnect()` released (before its
+/// offer is written, or after its answer has arrived) fails with `publishFailed` and a message
+/// saying so. One whose offer is written and waiting for its answer stays `notConnected`. A
+/// `publish()` interrupted
 /// by a lost connection is unchanged (`notConnected`, the signal to publish again once the session
 /// is back: RecoveryNothingQueuedTests), and so is a `publish()` kept across a loss
 /// (RecoveryWrittenPublishTests).
@@ -75,8 +77,9 @@ final class DisconnectWhilePublishingTests: XCTestCase {
     }
 
     /// Its offer written and waiting for the answer when disconnect() is called: the signaling
-    /// client fails the waiting request as its socket closes.
-    func test_publishWaitingForTheAnswerWhenDisconnectIsCalledFailsWithPublishFailed() async throws {
+    /// client fails the waiting request as its socket closes. Unchanged: `notConnected`, as for a
+    /// publish whose offer went out and whose answer did not come.
+    func test_publishWaitingForTheAnswerWhenDisconnectIsCalledStillFailsWithNotConnected() async throws {
         let h = RecoveryHarness()
         try await h.connect()
         let release = LockedBox(false)
@@ -93,7 +96,11 @@ final class DisconnectWhilePublishingTests: XCTestCase {
         release.value = true
         await waitFor("publish() settled") { outcome.value != nil }
 
-        assertCutByDisconnect(outcome)
+        guard case .failure(let error)? = outcome.value else {
+            XCTFail("publish() returned a stream after disconnect()")
+            return
+        }
+        XCTAssertEqual(error as? BandwidthRTCError, .notConnected)
         XCTAssertTrue(h.pcm.cleanupCalled || h.pcm.publishedStreamIds().isEmpty, "its local capture is stopped")
         XCTAssertEqual(h.sig.recoverSessionCalls.count, 0, "no recovery")
     }
