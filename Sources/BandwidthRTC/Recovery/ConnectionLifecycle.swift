@@ -153,6 +153,10 @@ final class ConnectionLifecycle: @unchecked Sendable {
     private var pauseWaker: (() -> Void)?
     /// The session whose `onReady` has been delivered.
     private var readySessionSerial: Int?
+    /// The session whose first `ready` has released connect() (`releaseConnectAtReady()`).
+    private var readyReleasedSessionSerial: Int?
+    /// The application's connect() waiting for the session's first `ready` (`waitForFirstReady()`).
+    private var readyWaiter: CheckedContinuation<Void, Error>?
     /// True while a recovery attempt rebuilds the peers after `recoverSession` answered
     /// `recovered: true`: the session is resumed on that socket, so a disconnect() then sends the
     /// leave at once.
@@ -269,6 +273,62 @@ final class ConnectionLifecycle: @unchecked Sendable {
         }
         readySessionSerial = sessionSerial
         return true
+    }
+
+    /// The session's first `ready` has been delivered to the application: a connect() waiting for
+    /// it returns.
+    func releaseConnectAtReady() {
+        lock.lock()
+        readyReleasedSessionSerial = sessionSerial
+        let waiter = readyWaiter
+        readyWaiter = nil
+        lock.unlock()
+        waiter?.resume()
+    }
+
+    /// connect() has set the session up and waits for the session's first `ready`. Returns once it
+    /// has arrived (at once if it already has). A loss before it: waits for that recovery's
+    /// outcome, like a connect() made during a recovery. Throws `notConnected` when the
+    /// application calls disconnect() or the session ends first. No timer bounds the wait.
+    func waitForFirstReady() async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            lock.lock()
+            if readyReleasedSessionSerial == sessionSerial {
+                lock.unlock()
+                continuation.resume()
+                return
+            }
+            if leaveRequested || ending {
+                lock.unlock()
+                continuation.resume(throwing: BandwidthRTCError.notConnected)
+                return
+            }
+            switch state {
+            case .recovering:
+                waiters.append(continuation)
+                lock.unlock()
+                return
+            case .connected:
+                if recoveryUnderWayHoldingLock {
+                    waiters.append(continuation)
+                    lock.unlock()
+                    return
+                }
+            case .idle, .connecting:
+                lock.unlock()
+                continuation.resume(throwing: BandwidthRTCError.notConnected)
+                return
+            }
+            readyWaiter = continuation
+            lock.unlock()
+        }
+    }
+
+    /// The connect() waiting for the first `ready`, taken out; the caller holds `lock`.
+    private func takeReadyWaiterHoldingLock() -> CheckedContinuation<Void, Error>? {
+        let waiter = readyWaiter
+        readyWaiter = nil
+        return waiter
     }
 
     // MARK: Application connect / disconnect
@@ -419,8 +479,11 @@ final class ConnectionLifecycle: @unchecked Sendable {
         let was = state
         leaveRequested = true
         leftSessionSerial = sessionSerial
-        let pending = waiters
+        var pending = waiters
         waiters.removeAll()
+        if let readyWaiter = takeReadyWaiterHoldingLock() {
+            pending.append(readyWaiter)
+        }
         if was != .recovering {
             state = .idle
             generation &+= 1
@@ -443,8 +506,11 @@ final class ConnectionLifecycle: @unchecked Sendable {
         }
         ending = true
         endedForGoodSessionSerial = sessionSerial
-        let pending = waiters
+        var pending = waiters
         waiters.removeAll()
+        if let readyWaiter = takeReadyWaiterHoldingLock() {
+            pending.append(readyWaiter)
+        }
         lock.unlock()
         failWaiters(pending)
     }
@@ -509,15 +575,23 @@ final class ConnectionLifecycle: @unchecked Sendable {
             return .startRecovery
         case .connected:
             if loss.isTerminal {
-                // No session from here on: a second loss before the teardown finishes is ignored
+                // No session from here on: a second loss before the teardown finishes is ignored.
+                // A connect() still waiting for the first ready fails.
                 state = .idle
                 generation &+= 1
+                if let readyWaiter = takeReadyWaiterHoldingLock() {
+                    readyWaiter.resume(throwing: BandwidthRTCError.notConnected)
+                }
                 return .endSession
             }
             state = .recovering
             lossDuringStep = false
             terminalCode = nil
             recoverySerial &+= 1
+            // A connect() still waiting for the first ready settles with this recovery's outcome
+            if let readyWaiter = takeReadyWaiterHoldingLock() {
+                waiters.append(readyWaiter)
+            }
             return .startRecovery
         case .recovering:
             lossDuringStep = true
@@ -797,8 +871,11 @@ final class ConnectionLifecycle: @unchecked Sendable {
         reconnectingTold = false
         reconnectedInFlight = false
         reconnectingOwed = false
-        let pending = waiters
+        var pending = waiters
         waiters.removeAll()
+        if let readyWaiter = takeReadyWaiterHoldingLock() {
+            pending.append(readyWaiter)
+        }
         pauseWaker?()
         pauseWaker = nil
         return pending

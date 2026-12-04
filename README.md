@@ -112,17 +112,23 @@ reconnection, and `onReconnecting`, are called on the main queue.
 Once `disconnect()` has started running, none of them is delivered. `disconnect()` is `async`: a
 `Task { await client.disconnect() }` started from inside one of these callbacks starts running
 later. From a main-actor Task that is after the rest of the current batch has been delivered;
-from another Task, some of the rest may still come first.
+from another Task, some of the rest may still come first. This is the intended behaviour.
 
 Do not block the main thread waiting for `disconnect()`. On a connected session it reads the
 final call stats, whose result is delivered on the main queue; if the main thread is blocked,
 that read gives up after its own timeout and `disconnect()` completes after a short delay.
 
 `onReady` is called once per session, at the first `ready` the gateway sends for it; it is not
-called again after a reconnection. `connect()` returns once the session is set up, which can be
-before `onReady`; `publish()` and the other actions can be called as soon as `connect()` has
-returned. An action whose request has not gone out when the connection is lost fails with
-`notConnected` and is not sent later.
+called again after a reconnection. `connect()` returns once the session is set up and that first
+`ready` has arrived, after `onReady`. **This is later than in earlier releases**, where
+`connect()` returned as soon as the setup was answered. If the connection is lost after the setup
+is answered and before `ready`, the SDK recovers it inside `connect()` (`onReconnecting`, then
+`onReconnected`): `connect()` returns once the session is back, and throws if it cannot be
+recovered. `disconnect()` while `connect()` waits makes it throw `notConnected`. There is no time
+limit on the wait for `ready` beyond the connection's own. `publish()` and the other actions can
+be called as soon as the setup has finished, also while `connect()` still waits for `ready`. An
+action whose request has not gone out when the connection is lost fails with `notConnected` and
+is not sent later.
 
 ### Where each callback is called
 
@@ -166,7 +172,9 @@ its audio resumes through the same stream; a call that ended during the outage g
 `onReconnecting` fires when the recovery starts and `onReconnected` when it completes. In between,
 `isConnected` is false and every action (`hangupConnection()`, `acceptStream()`,
 `declineStream()`, `publish()`, `requestOutboundConnection()`) fails at once with `notConnected`;
-nothing is queued, and DTMF is dropped. A `connect()` made meanwhile waits for the outcome.
+nothing is queued, and DTMF is dropped. An `unpublish()` made while reconnecting, or still in
+progress when the connection is lost, ends locally: the stream's tracks stop and nothing is sent.
+A `connect()` made meanwhile waits for the outcome.
 `disconnect()` returns at once, and nothing more is reported for the session.
 
 `onDisconnected` fires only when the SDK could not repair the session:

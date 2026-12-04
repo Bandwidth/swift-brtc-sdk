@@ -396,6 +396,12 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// recovering a lost connection, it starts nothing new and returns (or throws) with the
     /// outcome of that recovery.
     ///
+    /// Returns once the session is set up and the server's first `ready` for it has arrived
+    /// (after `onReady`), with no time limit on that wait. Actions can be made as soon as the setup
+    /// has finished, also while this call still waits for `ready`. A loss after the setup reply and
+    /// before `ready` is recovered inside this call, which returns once the session is back.
+    /// `disconnect()` while this call waits makes it throw `notConnected`.
+    ///
     /// When the connection closes while this call is setting the session up: before the server's
     /// reply to the setup has reached the SDK, the call throws and nothing else happens; after
     /// that reply, the session exists, so the SDK recovers it like any lost connection
@@ -452,10 +458,18 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             // outcome, and the end tears the session down once this call has stopped.
             Logger.shared.warn("Connection lost during connect(), after the setup reply - connect() settles with what that loss started")
             try await lifecycle.waitForRecoveryOutcome(releasingConnect: true)
+            networkMonitor.start { [weak self] event in
+                self?.handleNetworkEvent(event)
+            }
+            return
         }
+        // The session is set up; connect() returns at its first `ready`. Until then a loss is
+        // recovered inside this call (the network path monitor runs from here, so a network
+        // change is one), which settles with that recovery's outcome. Actions are sent meanwhile.
         networkMonitor.start { [weak self] event in
             self?.handleNetworkEvent(event)
         }
+        try await lifecycle.waitForFirstReady()
     }
 
     /// How the application's connect() ended its setup, when it did not fail.
@@ -2129,6 +2143,8 @@ public final class BandwidthRTCClient: @unchecked Sendable {
                 return
             }
             self.onReady?(metadata)
+            // connect() returns at the session's first ready, after onReady
+            self.lifecycle.releaseConnectAtReady()
         }
 
         // Handle established event
