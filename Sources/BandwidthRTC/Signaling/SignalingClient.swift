@@ -58,11 +58,9 @@ actor SignalingClient {
 
     // WebSocket state
     private var webSocket: (any WebSocketProtocol)?
-    /// Whether an application action's request (`SignalingRequestOrigin`) may be written on the
-    /// current connection. True on the application's connect. False on a recovery connect until
-    /// the recovery has completed (`allowApplicationRequests()`): on that connection nothing but
-    /// the recovery's own requests goes out before then.
-    private var applicationRequestsAllowed = true
+    /// The current connection's number: one more at every connect. An application action's
+    /// request (`SignalingRequestOrigin`) is written only on the connection it started on.
+    private var connectionNumber = 0
     private var urlSession: URLSession?
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
@@ -176,7 +174,7 @@ actor SignalingClient {
 
         self.urlSession = session
         self.webSocket = ws
-        self.applicationRequestsAllowed = (recoverAttempt == nil)
+        self.connectionNumber += 1
         self.isConnected = true
 
         // Start receiving messages
@@ -215,12 +213,8 @@ actor SignalingClient {
         pendingRequests.removeAll()
     }
 
-    func allowApplicationRequests() {
-        applicationRequestsAllowed = true
-    }
-
     func currentConnectionNumber() -> Int {
-        return 0
+        return connectionNumber
     }
 
     /// Drops the socket without telling the gateway anything: no `leave`, so the session can still
@@ -352,10 +346,11 @@ actor SignalingClient {
         guard let webSocket, isConnected else {
             throw BandwidthRTCError.notConnected
         }
-        // An application action that passed its own check before the connection was lost is not
-        // sent on a recovery's connection: it fails as if it had been made during the recovery
-        if SignalingRequestOrigin.isApplicationAction, !applicationRequestsAllowed {
-            log.info("RPC \(method) from an application action refused: the session is recovering")
+        // An application action's request is sent only on the connection the action started on:
+        // after a loss it fails as if it had been made during the recovery, and is never sent,
+        // also when it reaches this point after the recovery has completed
+        if let startedOn = SignalingRequestOrigin.applicationConnection, startedOn != connectionNumber {
+            log.info("RPC \(method) from an application action refused: it started on an earlier connection")
             throw BandwidthRTCError.notConnected
         }
 

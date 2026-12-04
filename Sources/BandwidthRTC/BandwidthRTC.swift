@@ -1399,10 +1399,6 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         // any callback below is sent. A connect() made during the recovery returns before the
         // callbacks run; nothing else was waiting, every other action made during the recovery
         // failed at once.
-        // The application's requests may go out on this connection from here on (a recovery
-        // connection refuses them until now, so an action that passed its check before the loss
-        // is never sent during the recovery)
-        await signaling?.allowApplicationRequests()
         let completed = lifecycle.recoveryComplete(recovery: recovery) {
             self.isConnected = true
         }
@@ -1789,9 +1785,10 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     public func publish(audio: Bool = true, alias: String? = nil) async throws -> RtcStream {
         // Nothing is queued during a recovery: not connected, so this fails at once and no local
         // capture starts. The application publishes again once the session is back.
-        guard isConnected, let pcManager = peerConnectionManager, let signalingClient = signaling else {
+        guard let pcManager = peerConnectionManager else {
             throw BandwidthRTCError.notConnected
         }
+        let (signalingClient, connection) = try await signalingForApplicationAction()
 
         // 1. Wait for the publish PC's initial ICE handshake to complete.
         //    The server rejects offerSdp with "peer not ready" if the initial
@@ -1817,7 +1814,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             //    and the capture started for it stops.
             let result: OfferSdpResult
             do {
-                result = try await SignalingRequestOrigin.applicationAction {
+                result = try await SignalingRequestOrigin.applicationAction(on: connection) {
                     try await signalingClient.offerSdp(sdpOffer: localOffer, peerType: "publish")
                 }
             } catch BandwidthRTCError.notConnected {
@@ -1849,7 +1846,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             throw BandwidthRTCError.notConnected
         }
 
-        guard isConnected, let signalingClient = signaling else {
+        guard case let (signalingClient, connection)? = try? await signalingForApplicationAction() else {
             // Disconnected (e.g. a reconnect attempt is in flight): the publish peer connection
             // is dead and there is no signaling channel to renegotiate over, but the stream's
             // tracks are still a local resource and should stop like any other unpublish.
@@ -1879,7 +1876,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             try await pcManager.waitForPublishIceConnected()
             try await publishLock.withLock {
                 let localOffer = try await pcManager.createPublishOffer()
-                let result = try await SignalingRequestOrigin.applicationAction {
+                let result = try await SignalingRequestOrigin.applicationAction(on: connection) {
                     try await signalingClient.offerSdp(sdpOffer: localOffer, peerType: "publish")
                 }
                 try await pcManager.applyPublishAnswer(localOffer: localOffer, remoteAnswer: result.sdpAnswer)
@@ -1944,14 +1941,29 @@ public final class BandwidthRTCClient: @unchecked Sendable {
 
     // MARK: - Call Control (Low-Level)
 
+    /// The signaling client and the number of its current connection, for an application action
+    /// that is starting. The number is read before the connected check: if a loss comes first,
+    /// the check fails (the session is recovering); if it comes later, the number is the lost
+    /// connection's, and the action's request is refused on any other (`SignalingRequestOrigin`).
+    private func signalingForApplicationAction() async throws -> (any SignalingClientProtocol, Int) {
+        guard let sig = signaling else {
+            throw BandwidthRTCError.notConnected
+        }
+        let connection = await sig.currentConnectionNumber()
+        guard isConnected, signaling === sig else {
+            throw BandwidthRTCError.notConnected
+        }
+        return (sig, connection)
+    }
+
     /// Request an outbound connection to a phone number, endpoint, or call ID.
     /// While the SDK is recovering a lost connection this fails at once with `notConnected` and
     /// is never sent, also not after the recovery: call it again once the session is back.
     public func requestOutboundConnection(id: String, type: EndpointType) async throws -> OutboundConnectionResult {
         // During a recovery: not connected, so this fails at once and is never sent
-        guard let sig = signaling, isConnected else { throw BandwidthRTCError.notConnected }
+        let (sig, connection) = try await signalingForApplicationAction()
         hasActiveCall = true
-        return try await SignalingRequestOrigin.applicationAction {
+        return try await SignalingRequestOrigin.applicationAction(on: connection) {
             try await sig.requestOutboundConnection(id: id, type: type)
         }
     }
@@ -1961,9 +1973,9 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// is never sent, also not after the recovery: call it again once the session is back.
     public func hangupConnection(endpoint: String, type: EndpointType) async throws -> HangupResult {
         // During a recovery: not connected, so this fails at once and is never sent
-        guard let sig = signaling, isConnected else { throw BandwidthRTCError.notConnected }
+        let (sig, connection) = try await signalingForApplicationAction()
         Logger.shared.info("hangupConnection called (endpoint=\(endpoint), type=\(type))")
-        let result = try await SignalingRequestOrigin.applicationAction {
+        let result = try await SignalingRequestOrigin.applicationAction(on: connection) {
             try await sig.hangupConnection(endpoint: endpoint, type: type)
         }
         Logger.shared.info("hangupConnection succeeded (result=\(result.result ?? "nil")) — clearing active call")
@@ -1977,9 +1989,9 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// is never sent, also not after the recovery: call it again once the session is back.
     public func acceptStream() async throws {
         // During a recovery: not connected, so this fails at once and is never sent
-        guard let sig = signaling, isConnected else { throw BandwidthRTCError.notConnected }
+        let (sig, connection) = try await signalingForApplicationAction()
         Logger.shared.info("acceptStream called")
-        try await SignalingRequestOrigin.applicationAction {
+        try await SignalingRequestOrigin.applicationAction(on: connection) {
             try await sig.acceptStream()
         }
         Logger.shared.debug("acceptStream succeeded")
@@ -1991,9 +2003,9 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// is never sent, also not after the recovery: call it again once the session is back.
     public func declineStream() async throws {
         // During a recovery: not connected, so this fails at once and is never sent
-        guard let sig = signaling, isConnected else { throw BandwidthRTCError.notConnected }
+        let (sig, connection) = try await signalingForApplicationAction()
         Logger.shared.info("declineStream called")
-        try await SignalingRequestOrigin.applicationAction {
+        try await SignalingRequestOrigin.applicationAction(on: connection) {
             try await sig.declineStream()
         }
         Logger.shared.debug("declineStream succeeded")

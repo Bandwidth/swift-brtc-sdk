@@ -2,15 +2,15 @@ import Foundation
 
 /// Marks the signaling requests an application action makes (publish, unpublish, hangup, accept,
 /// decline, an outbound request), as opposed to the SDK's own requests (setup, recovery, answers,
-/// the republish, ping).
+/// the republish, ping), with the signaling connection the action started on.
 ///
-/// An application action checks that the session is connected when it starts, then awaits other
-/// work before it sends its request. If the connection is lost meanwhile and a recovery connects
-/// again, the request would otherwise be written on the recovery's connection. The signaling
-/// client refuses a marked request on a recovery connection until the recovery has completed
-/// (`allowApplicationRequests()`), so it fails with `notConnected` and is never sent.
+/// An application action checks that the session is connected when it starts, then may await
+/// other work before it sends its request. If the connection is lost meanwhile, a recovery
+/// connects again (a new connection, with a new number). The signaling client refuses a marked
+/// request on any connection other than the one it started on, without writing it: the action
+/// fails with `notConnected` and its request is never sent, also when its wait outlasts the whole
+/// recovery. Nothing is queued across a recovery.
 enum SignalingRequestOrigin {
-    @TaskLocal static var isApplicationAction = false
     /// The signaling connection the application action started on (see
     /// `SignalingClientProtocol.currentConnectionNumber()`), nil for the SDK's own requests.
     @TaskLocal static var applicationConnection: Int?
@@ -18,16 +18,7 @@ enum SignalingRequestOrigin {
     /// Runs `body` with its signaling requests marked as an application action's that started on
     /// signaling connection `connection`.
     static func applicationAction<T>(on connection: Int, _ body: () async throws -> T) async rethrows -> T {
-        return try await $isApplicationAction.withValue(true) {
-            try await $applicationConnection.withValue(connection) {
-                try await body()
-            }
-        }
-    }
-
-    /// Runs `body` with its signaling requests marked as an application action's.
-    static func applicationAction<T>(_ body: () async throws -> T) async rethrows -> T {
-        return try await $isApplicationAction.withValue(true) {
+        return try await $applicationConnection.withValue(connection) {
             try await body()
         }
     }

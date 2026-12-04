@@ -20,11 +20,9 @@ protocol SignalingClientProtocol: AnyObject, Sendable {
     func hangupConnection(endpoint: String, type: EndpointType) async throws -> HangupResult
     func acceptStream() async throws
     func declineStream() async throws
-    /// Lets the requests of application actions (`SignalingRequestOrigin`) be sent on the current
-    /// connection: called when a recovery completes. A recovery connect refuses them until then.
-    func allowApplicationRequests() async
     /// The number of the current connection: it goes up by one at every connect, the
-    /// application's and each recovery attempt's.
+    /// application's and each recovery attempt's. An application action's request
+    /// (`SignalingRequestOrigin`) is refused on any connection but the one it started on.
     func currentConnectionNumber() async -> Int
 }
 

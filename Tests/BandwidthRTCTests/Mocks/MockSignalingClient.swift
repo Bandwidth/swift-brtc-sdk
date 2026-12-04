@@ -228,35 +228,17 @@ final class MockSignalingClient: @unchecked Sendable, SignalingClientProtocol {
     /// Runs inside offerSdp after it is counted; throw from it to fail that offer.
     var offerSdpScript: (@Sendable () async throws -> Void)?
 
-    // MARK: - Application requests on a recovery connection
+    // MARK: - Application requests tied to their connection
 
-    /// Models the real client: a recovery connect refuses the requests of application actions
-    /// (`SignalingRequestOrigin`) until `allowApplicationRequests()`; the application's connect
-    /// allows them. A refused request is not counted as sent; it is listed here and fails with
-    /// `notConnected`.
-    private var applicationRequestsAllowedStorage = true
+    /// Models the real client: an application action's request (`SignalingRequestOrigin`) is
+    /// refused on any connection but the one it started on. A refused request is not counted as
+    /// sent; it is listed here and fails with `notConnected`.
     private var refusedApplicationRequestsStorage: [String] = []
-    private var allowApplicationRequestsCallCountStorage = 0
-
-    var allowApplicationRequestsCallCount: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return allowApplicationRequestsCallCountStorage
-    }
 
     var refusedApplicationRequests: [String] {
         lock.lock()
         defer { lock.unlock() }
         return refusedApplicationRequestsStorage
-    }
-
-    func allowApplicationRequests() async {
-        lock.lock()
-        applicationRequestsAllowedStorage = true
-        allowApplicationRequestsCallCountStorage += 1
-        let callLog = onCall
-        lock.unlock()
-        callLog?("allowApplicationRequests")
     }
 
     /// The current connection's number: one more at every connect (models the real client).
@@ -269,27 +251,21 @@ final class MockSignalingClient: @unchecked Sendable, SignalingClientProtocol {
         lock.lock()
         let number = connectionNumberStorage
         let script = currentConnectionNumberScript
-        let callLog = onCall
         lock.unlock()
-        callLog?("currentConnectionNumber(\(number))")
         if let script {
             await script()
         }
         return number
     }
 
-    /// Throws `notConnected` for an application action's request the current connection refuses:
-    /// one that started on another connection, or (on a recovery connection) before
-    /// `allowApplicationRequests()`.
+    /// Throws `notConnected` for an application action's request that started on another
+    /// connection.
     private func refuseIfApplicationRequestNotAllowed(_ name: String) throws {
-        guard SignalingRequestOrigin.isApplicationAction else {
+        guard let started = SignalingRequestOrigin.applicationConnection else {
             return
         }
         lock.lock()
-        var allowed = applicationRequestsAllowedStorage
-        if let started = SignalingRequestOrigin.applicationConnection, started != connectionNumberStorage {
-            allowed = false
-        }
+        let allowed = (started == connectionNumberStorage)
         if !allowed {
             refusedApplicationRequestsStorage.append(name)
         }
@@ -311,7 +287,6 @@ final class MockSignalingClient: @unchecked Sendable, SignalingClientProtocol {
         lock.lock()
         connectCalledCountStorage += 1
         connectRecoverAttemptsStorage.append(recoverAttempt)
-        applicationRequestsAllowedStorage = (recoverAttempt == nil)
         connectionNumberStorage += 1
         let error = shouldThrowOnConnect
         let delay = connectDelayMs
