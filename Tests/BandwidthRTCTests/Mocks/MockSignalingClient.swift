@@ -283,11 +283,13 @@ final class MockSignalingClient: @unchecked Sendable, SignalingClientProtocol {
 
     // MARK: - SignalingClientProtocol
 
-    func connect(authParams: RtcAuthParams, options: RtcOptions?, recoverAttempt: Int?) async throws {
+    @discardableResult
+    func connect(authParams: RtcAuthParams, options: RtcOptions?, recoverAttempt: Int?) async throws -> Int {
         lock.lock()
         connectCalledCountStorage += 1
         connectRecoverAttemptsStorage.append(recoverAttempt)
         connectionNumberStorage += 1
+        let number = connectionNumberStorage
         let error = shouldThrowOnConnect
         let delay = connectDelayMs
         let script = connectScript
@@ -311,6 +313,7 @@ final class MockSignalingClient: @unchecked Sendable, SignalingClientProtocol {
         if let error {
             throw error
         }
+        return number
     }
 
     /// Lets a connect that `holdConnect` is keeping open finish.
@@ -367,6 +370,7 @@ final class MockSignalingClient: @unchecked Sendable, SignalingClientProtocol {
     }
 
     func recoverSession(params: RecoverSessionParams) async throws -> RecoverSessionResult {
+        try refuseIfApplicationRequestNotAllowed("recoverSession(\(params.attempt))")
         lock.lock()
         recoverSessionCallsStorage.append(params)
         let script = recoverSessionScript
@@ -430,6 +434,7 @@ final class MockSignalingClient: @unchecked Sendable, SignalingClientProtocol {
     }
 
     func setMediaPreferences(autoAccept: Bool = true) async throws -> SetMediaPreferencesResult {
+        try refuseIfApplicationRequestNotAllowed("setMediaPreferences")
         lock.lock()
         setMediaPreferencesCallCountStorage += 1
         setMediaPreferencesAutoAcceptArgsStorage.append(autoAccept)
@@ -468,6 +473,7 @@ final class MockSignalingClient: @unchecked Sendable, SignalingClientProtocol {
     }
 
     func answerSdp(sdpAnswer: String, peerType: String) async throws {
+        try refuseIfApplicationRequestNotAllowed("answerSdp(\(peerType))")
         lock.lock()
         answerSdpCallsStorage.append((sdpAnswer: sdpAnswer, peerType: peerType))
         let error = shouldThrowOnAnswerSdp
@@ -572,11 +578,15 @@ final class MockSignalingClient: @unchecked Sendable, SignalingClientProtocol {
     // MARK: - Test helpers
 
     /// Simulate the server delivering an event notification.
+    /// Delivered as from the current connection (see `SignalingRequestOrigin.deliveringConnection`).
     func triggerEvent(_ method: String, data: Data = Data()) {
         lock.lock()
         let handler = eventHandlers[method]
+        let connection = connectionNumberStorage
         lock.unlock()
-        handler?(data)
+        SignalingRequestOrigin.$deliveringConnection.withValue(connection) {
+            handler?(data)
+        }
     }
 
     /// Check if a specific event handler is registered.

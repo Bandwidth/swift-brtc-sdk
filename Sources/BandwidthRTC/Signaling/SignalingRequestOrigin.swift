@@ -14,6 +14,16 @@ enum SignalingRequestOrigin {
     /// The signaling connection the application action started on (see
     /// `SignalingClientProtocol.currentConnectionNumber()`), nil for the SDK's own requests.
     @TaskLocal static var applicationConnection: Int?
+    /// Set by the signaling client while it delivers a server notification: the number of the
+    /// connection the notification arrived on. An event handler reads it synchronously.
+    @TaskLocal static var deliveringConnection: Int?
+
+    /// Runs `body` with its signaling requests bound to signaling connection `connection`.
+    static func boundTo<T>(_ connection: Int, _ body: () async throws -> T) async rethrows -> T {
+        return try await $applicationConnection.withValue(connection) {
+            try await body()
+        }
+    }
 
     /// Runs `body` with its signaling requests marked as an application action's that started on
     /// signaling connection `connection`.

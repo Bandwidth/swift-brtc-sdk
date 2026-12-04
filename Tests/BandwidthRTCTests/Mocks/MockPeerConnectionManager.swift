@@ -319,6 +319,14 @@ final class MockPeerConnectionManager: @unchecked Sendable, PeerConnectionManage
     }
 
     func createPublishOffer() async throws -> String {
+        if holdCreatePublishOffer {
+            holdCreatePublishOffer = false
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                iceHoldLock.lock()
+                pendingCreatePublishOffer = continuation
+                iceHoldLock.unlock()
+            }
+        }
         if let error = shouldThrowOnCreatePublishOffer { throw error }
         return createPublishOfferResult
     }
@@ -388,9 +396,58 @@ final class MockPeerConnectionManager: @unchecked Sendable, PeerConnectionManage
         }
     }
 
+    /// When true, handlePublishSdpOffer waits for `releasePublishOffer`: a gateway publish offer
+    /// still being applied.
+    var holdPublishOffer = false
+    private var pendingPublishOffer: CheckedContinuation<Void, Never>?
+
+    var isPublishOfferPending: Bool {
+        iceHoldLock.lock()
+        defer {
+            iceHoldLock.unlock()
+        }
+        return pendingPublishOffer != nil
+    }
+
+    func releasePublishOffer() {
+        iceHoldLock.lock()
+        let pending = pendingPublishOffer
+        pendingPublishOffer = nil
+        iceHoldLock.unlock()
+        pending?.resume()
+    }
+
+    /// When true, createPublishOffer waits for `releaseCreatePublishOffer` (then sets itself
+    /// false): holds a publish negotiation, such as the republish, before its offer is sent.
+    var holdCreatePublishOffer = false
+    private var pendingCreatePublishOffer: CheckedContinuation<Void, Never>?
+
+    var isCreatePublishOfferPending: Bool {
+        iceHoldLock.lock()
+        defer {
+            iceHoldLock.unlock()
+        }
+        return pendingCreatePublishOffer != nil
+    }
+
+    func releaseCreatePublishOffer() {
+        iceHoldLock.lock()
+        let pending = pendingCreatePublishOffer
+        pendingCreatePublishOffer = nil
+        iceHoldLock.unlock()
+        pending?.resume()
+    }
+
     func handlePublishSdpOffer(sdpOffer: String, sdpRevision: Int?) async throws -> String {
         handlePublishSdpOfferCallCount += 1
         handlePublishSdpOfferRevisionArg = sdpRevision
+        if holdPublishOffer {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                iceHoldLock.lock()
+                pendingPublishOffer = continuation
+                iceHoldLock.unlock()
+            }
+        }
         if let error = shouldThrowOnHandlePublishSdpOffer { throw error }
         return handlePublishSdpOfferResult
     }

@@ -131,7 +131,8 @@ actor SignalingClient {
     /// Opens the WebSocket. `recoverAttempt` is nil for the application's connect; for a recovery
     /// connect it is the session's attempt count, sent as `recover=<n>`, and the caller's first RPC
     /// on the socket must then be `recoverSession`.
-    func connect(authParams: RtcAuthParams, options: RtcOptions?, recoverAttempt: Int?) async throws {
+    @discardableResult
+    func connect(authParams: RtcAuthParams, options: RtcOptions?, recoverAttempt: Int?) async throws -> Int {
         guard !isConnected else { throw BandwidthRTCError.alreadyConnected }
 
         let baseURL = options?.websocketUrl ?? defaultGatewayURL
@@ -187,6 +188,7 @@ actor SignalingClient {
         startDiagnosticsLoop()
 
         log.debug("WebSocket connection initiated")
+        return connectionNumber
     }
 
     func disconnect() async {

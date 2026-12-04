@@ -425,7 +425,7 @@ final class SignalingClientTests: XCTestCase {
         let refused = LockedBox<Error?>(nil)
         let stale = Task {
             do {
-                _ = try await SignalingRequestOrigin.applicationAction(on: startedOn) {
+                _ = try await SignalingRequestOrigin.boundTo(startedOn) {
                     try await sut.offerSdp(sdpOffer: "stale-offer", peerType: "publish")
                 }
             } catch {
@@ -450,12 +450,35 @@ final class SignalingClientTests: XCTestCase {
         let current = await sut.currentConnectionNumber()
 
         let appTask = Task {
-            _ = try? await SignalingRequestOrigin.applicationAction(on: current) {
+            _ = try? await SignalingRequestOrigin.boundTo(current) {
                 try await sut.offerSdp(sdpOffer: "app-offer", peerType: "publish")
             }
         }
         await waitFor("the application request written") { mockWS.sentStrings().contains(where: { $0.contains("app-offer") }) }
         await sut.abandon()
         _ = await appTask.value
+    }
+
+    /// A server notification is delivered with the number of the connection it arrived on, so a
+    /// handler can bind its answer to that connection (R-100, R-117 f).
+    func test_R100_R117f_notificationIsDeliveredWithTheConnectionItArrivedOn() async throws {
+        let mockWS = MockWebSocket()
+        let sut = SignalingClient { _ in (mockWS, nil) }
+        let seen = LockedBox<Int?>(nil)
+        let delivered = LockedBox(false)
+        await sut.onEvent("sdpOffer") { _ in
+            seen.value = SignalingRequestOrigin.deliveringConnection
+            delivered.value = true
+        }
+        let connectTask = Task { try await sut.connect(authParams: self.validAuthParams, options: nil) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        connectTask.cancel()
+        let current = await sut.currentConnectionNumber()
+
+        mockWS.enqueue(.string(#"{"jsonrpc":"2.0","method":"sdpOffer","params":{"peerType":"subscribe","sdpOffer":"v=0","sdpRevision":2}}"#))
+        await waitFor("the notification delivered") { delivered.value }
+
+        XCTAssertEqual(seen.value, current, "delivered with the connection it arrived on")
+        await sut.abandon()
     }
 }

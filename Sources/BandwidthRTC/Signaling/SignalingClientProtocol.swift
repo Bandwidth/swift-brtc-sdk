@@ -4,7 +4,9 @@ import Foundation
 protocol SignalingClientProtocol: AnyObject, Sendable {
     /// `recoverAttempt` is nil for the application's connect and the session's attempt count for a
     /// recovery connect (sent as `recover=<n>`).
-    func connect(authParams: RtcAuthParams, options: RtcOptions?, recoverAttempt: Int?) async throws
+    /// Returns the new connection's number (see `currentConnectionNumber()`).
+    @discardableResult
+    func connect(authParams: RtcAuthParams, options: RtcOptions?, recoverAttempt: Int?) async throws -> Int
     func disconnect() async
     /// Drops the socket without sending `leave`.
     func abandon() async
