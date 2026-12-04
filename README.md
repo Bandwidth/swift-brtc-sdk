@@ -128,7 +128,9 @@ recovered. `disconnect()` while `connect()` waits makes it throw `notConnected`.
 limit on the wait for `ready` beyond the connection's own. `publish()` and the other actions can
 be called as soon as the setup has finished, also while `connect()` still waits for `ready`. An
 action whose request has not gone out when the connection is lost fails with `notConnected` and
-is not sent later.
+is not sent later. A `publish()` still in progress when you call `disconnect()` fails with
+`publishFailed("disconnect() was called while publishing")`, or with `notConnected` if its offer
+had been sent and the answer had not come yet; either way its media is released.
 
 ### Where each callback is called
 

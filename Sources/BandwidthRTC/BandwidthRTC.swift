@@ -1830,6 +1830,10 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// the call does not fail: the recovery offers the stream again, and the call returns that
     /// stream once the session is back. It throws `notConnected` if the session does not come back
     /// or `disconnect()` is called meanwhile, and `publishFailed` if offering it again fails.
+    /// A call that meets the media released by the application's `disconnect()` (with no lost
+    /// connection first), before its offer was sent or after the answer came, throws
+    /// `publishFailed("disconnect() was called while publishing")`; one whose offer was sent and
+    /// whose answer had not come throws `notConnected`.
     public func publish(audio: Bool = true, alias: String? = nil) async throws -> RtcStream {
         // Nothing is queued during a recovery: not connected, so this fails at once and no local
         // capture starts. The application publishes again once the session is back.
@@ -1837,7 +1841,80 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             throw BandwidthRTCError.notConnected
         }
         let (signalingClient, connection) = try await signalingForApplicationAction()
+        // The session this publish runs in: a disconnect() in it while the publish is in progress
+        // makes the publish fail with publishFailed saying so (`publishFailure`)
+        let session = lifecycle.currentSession
 
+        let step: PublishStep
+        do {
+            step = try await exchangePublishOffer(
+                audio: audio,
+                pcManager: pcManager,
+                signalingClient: signalingClient,
+                connection: connection
+            )
+        } catch {
+            throw await publishFailure(error, session: session, signalingClient: signalingClient, connection: connection)
+        }
+
+        let mediaStream: RTCMediaStream
+        switch step {
+        case .answered(let answered):
+            guard !lifecycle.hasLeft(session: session) else {
+                // disconnect() was called while the answer was being applied
+                await publishLock.withLock {
+                    pcManager.removeLocalTracks(streamId: answered.streamId)
+                }
+                throw BandwidthRTCError.publishFailed(Self.disconnectedWhilePublishing)
+            }
+            mediaStream = answered
+        case .answerLost(let kept):
+            mediaStream = try await waitForTheRepublish(of: kept, signalingClient: signalingClient)
+        }
+
+        var mediaTypes: [MediaType] = []
+        if audio { mediaTypes.append(.audio) }
+
+        let stream = RtcStream(mediaStream: mediaStream, mediaTypes: mediaTypes, alias: alias)
+        Logger.shared.info("Published stream \(stream.streamId)")
+        return stream
+    }
+
+    /// The text of the `publishFailed` a publish() gets when the application calls disconnect()
+    /// while it is in progress.
+    static let disconnectedWhilePublishing = "disconnect() was called while publishing"
+
+    /// How a failure of publish() before its offer is written, or once its answer has arrived,
+    /// reaches the application. When the application called disconnect() in the publish's session
+    /// meanwhile, and no lost connection came first, it is `publishFailed` saying so; otherwise the
+    /// error as it is (a lost connection gives `notConnected`, the signal to publish again once the
+    /// session is back). A publish whose offer was written and whose answer did not come is not
+    /// judged here (`waitForTheRepublish`).
+    private func publishFailure(
+        _ error: Error,
+        session: Int,
+        signalingClient: any SignalingClientProtocol,
+        connection: Int
+    ) async -> Error {
+        guard lifecycle.hasLeft(session: session), lifecycle.currentState != .recovering else {
+            return error
+        }
+        // A recovery connection since the publish started: a loss came first
+        guard await signalingClient.currentConnectionNumber() == connection else {
+            return error
+        }
+        Logger.shared.info("publish: disconnect() was called while publishing - \(error)")
+        return BandwidthRTCError.publishFailed(Self.disconnectedWhilePublishing)
+    }
+
+    /// publish()'s steps up to the server's answer: wait for the publishing peer, then, under the
+    /// publish lock, add the track, create the offer, send it and apply the answer.
+    private func exchangePublishOffer(
+        audio: Bool,
+        pcManager: any PeerConnectionManagerProtocol,
+        signalingClient: any SignalingClientProtocol,
+        connection: Int
+    ) async throws -> PublishStep {
         // 1. Wait for the publish PC's initial ICE handshake to complete.
         //    The server rejects offerSdp with "peer not ready" if the initial
         //    handshake hasn't finished.
@@ -1848,7 +1925,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         // Adding the track, creating the offer, and applying the answer all have to happen
         // atomically: an unpublish() (or a gateway ICE-restart offer) racing in between could
         // otherwise remove a transceiver mid-offer, or renegotiate before this track is attached.
-        let step = try await publishLock.withLock { () -> PublishStep in
+        return try await publishLock.withLock { () -> PublishStep in
             // The wait above can outlast a loss and a whole recovery, and then ends on the
             // publishing peer the recovery built. Nothing is added to a peer unless the publish
             // is still on the connection it started on.
@@ -1892,21 +1969,6 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             Logger.shared.debug("Publish SDP exchange complete")
             return .answered(mediaStream)
         }
-
-        let mediaStream: RTCMediaStream
-        switch step {
-        case .answered(let answered):
-            mediaStream = answered
-        case .answerLost(let kept):
-            mediaStream = try await waitForTheRepublish(of: kept, signalingClient: signalingClient)
-        }
-
-        var mediaTypes: [MediaType] = []
-        if audio { mediaTypes.append(.audio) }
-
-        let stream = RtcStream(mediaStream: mediaStream, mediaTypes: mediaTypes, alias: alias)
-        Logger.shared.info("Published stream \(stream.streamId)")
-        return stream
     }
 
     /// How publish()'s offer exchange ended under the publish lock.
