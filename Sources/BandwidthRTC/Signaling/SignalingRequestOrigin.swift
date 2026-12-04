@@ -11,6 +11,19 @@ import Foundation
 /// (`allowApplicationRequests()`), so it fails with `notConnected` and is never sent.
 enum SignalingRequestOrigin {
     @TaskLocal static var isApplicationAction = false
+    /// The signaling connection the application action started on (see
+    /// `SignalingClientProtocol.currentConnectionNumber()`), nil for the SDK's own requests.
+    @TaskLocal static var applicationConnection: Int?
+
+    /// Runs `body` with its signaling requests marked as an application action's that started on
+    /// signaling connection `connection`.
+    static func applicationAction<T>(on connection: Int, _ body: () async throws -> T) async rethrows -> T {
+        return try await $isApplicationAction.withValue(true) {
+            try await $applicationConnection.withValue(connection) {
+                try await body()
+            }
+        }
+    }
 
     /// Runs `body` with its signaling requests marked as an application action's.
     static func applicationAction<T>(_ body: () async throws -> T) async rethrows -> T {

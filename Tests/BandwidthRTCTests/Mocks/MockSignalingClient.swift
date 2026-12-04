@@ -259,13 +259,37 @@ final class MockSignalingClient: @unchecked Sendable, SignalingClientProtocol {
         callLog?("allowApplicationRequests")
     }
 
-    /// Throws `notConnected` for an application action's request the current connection refuses.
+    /// The current connection's number: one more at every connect (models the real client).
+    private var connectionNumberStorage = 0
+    /// Runs inside currentConnectionNumber() after the number is read and before it is returned:
+    /// a test can hold an application action there while the connection is lost and recovered.
+    var currentConnectionNumberScript: (@Sendable () async -> Void)?
+
+    func currentConnectionNumber() async -> Int {
+        lock.lock()
+        let number = connectionNumberStorage
+        let script = currentConnectionNumberScript
+        let callLog = onCall
+        lock.unlock()
+        callLog?("currentConnectionNumber(\(number))")
+        if let script {
+            await script()
+        }
+        return number
+    }
+
+    /// Throws `notConnected` for an application action's request the current connection refuses:
+    /// one that started on another connection, or (on a recovery connection) before
+    /// `allowApplicationRequests()`.
     private func refuseIfApplicationRequestNotAllowed(_ name: String) throws {
         guard SignalingRequestOrigin.isApplicationAction else {
             return
         }
         lock.lock()
-        let allowed = applicationRequestsAllowedStorage
+        var allowed = applicationRequestsAllowedStorage
+        if let started = SignalingRequestOrigin.applicationConnection, started != connectionNumberStorage {
+            allowed = false
+        }
         if !allowed {
             refusedApplicationRequestsStorage.append(name)
         }
@@ -288,6 +312,7 @@ final class MockSignalingClient: @unchecked Sendable, SignalingClientProtocol {
         connectCalledCountStorage += 1
         connectRecoverAttemptsStorage.append(recoverAttempt)
         applicationRequestsAllowedStorage = (recoverAttempt == nil)
+        connectionNumberStorage += 1
         let error = shouldThrowOnConnect
         let delay = connectDelayMs
         let script = connectScript

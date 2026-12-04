@@ -23,6 +23,9 @@ protocol SignalingClientProtocol: AnyObject, Sendable {
     /// Lets the requests of application actions (`SignalingRequestOrigin`) be sent on the current
     /// connection: called when a recovery completes. A recovery connect refuses them until then.
     func allowApplicationRequests() async
+    /// The number of the current connection: it goes up by one at every connect, the
+    /// application's and each recovery attempt's.
+    func currentConnectionNumber() async -> Int
 }
 
 extension SignalingClient: SignalingClientProtocol {}

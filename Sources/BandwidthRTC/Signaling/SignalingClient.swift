@@ -219,6 +219,10 @@ actor SignalingClient {
         applicationRequestsAllowed = true
     }
 
+    func currentConnectionNumber() -> Int {
+        return 0
+    }
+
     /// Drops the socket without telling the gateway anything: no `leave`, so the session can still
     /// be resumed by a recovery. Used when the connection is already considered lost (a failed peer,
     /// an abandoned recovery attempt). Pending requests fail; buffered diagnostics are kept for the

@@ -230,15 +230,15 @@ final class RecoveryNothingQueuedTests: XCTestCase {
         XCTAssertEqual(h.sig.offerSdpCallCount, 1)
     }
 
-    // MARK: - (e) an action that started before the loss
+    // MARK: - (f) an action in flight across the loss
 
     /// connect() has returned (before the session's first `ready`), and the application's
     /// publish() has passed its check and is waiting for the publish peer when the connection is
     /// lost. The recovery connects again and sends recoverSession. When the publish then goes on,
     /// its offer is not sent on the recovery's connection: publish() fails with `.notConnected`,
     /// its local capture is stopped, and nothing but the recovery's own requests goes out until
-    /// the recovery has completed (R-117, R-14 b).
-    func test_R117e_R14b_publishInFlightAcrossTheLossIsNeverSentOnTheRecoveryConnection() async throws {
+    /// the recovery has completed (R-117 f, R-14 b).
+    func test_R117f_R14b_publishInFlightAcrossTheLossIsNeverSentOnTheRecoveryConnection() async throws {
         let h = RecoveryHarness()
         try await h.connect()
         XCTAssertEqual(h.events.readyCount, 0, "connect() returned before the session's ready")
@@ -285,5 +285,118 @@ final class RecoveryNothingQueuedTests: XCTestCase {
         let published = try await h.sut.publish(audio: true)
         XCTAssertEqual(h.sig.offerSdpCallCount, 1)
         XCTAssertEqual(h.pcm.publishedStreamIds(), [published.streamId])
+    }
+
+    /// publish() is still waiting for the publish peer when the whole recovery has completed. Its
+    /// offer started on the connection that was lost: it is never sent, also not after the
+    /// recovery, and publish() fails with `.notConnected` (R-117 f).
+    func test_R117f_publishWaitingThroughTheWholeRecoveryIsNeverSent() async throws {
+        let h = RecoveryHarness()
+        try await h.connect()
+        h.pcm.holdPublishIce = true
+        let outcome = LockedBox<Result<RtcStream, Error>?>(nil)
+        let sut = h.sut
+        Task {
+            do {
+                outcome.value = .success(try await sut.publish(audio: true))
+            } catch {
+                outcome.value = .failure(error)
+            }
+        }
+        await waitFor("publish() waiting for the publish peer") { h.pcm.isPublishIcePending }
+        h.pcm.holdPublishIce = false
+
+        h.loseConnection()
+        await waitFor("session back") { h.state == .connected }
+        h.pcm.releasePublishIce()
+        await waitFor("publish() settled") { outcome.value != nil }
+
+        if case .success? = outcome.value {
+            XCTFail("publish() succeeded: an offer from before the loss was sent after the recovery")
+        }
+        if case .failure(let error)? = outcome.value {
+            XCTAssertEqual(error as? BandwidthRTCError, .notConnected)
+        }
+        XCTAssertEqual(h.sig.offerSdpCallCount, 0, "never sent, also not after the recovery")
+        XCTAssertEqual(h.sig.refusedApplicationRequests, ["offerSdp(publish)"])
+        XCTAssertEqual(h.pcm.publishedStreamIds(), [], "its local capture is stopped")
+    }
+
+    /// unpublish() is still waiting for the publish peer when the whole recovery has completed:
+    /// its offer is never sent, and the stream ends locally, as for an unpublish made while not
+    /// connected (R-117 f).
+    func test_R117f_unpublishWaitingThroughTheWholeRecoveryEndsLocallyAndIsNeverSent() async throws {
+        let h = RecoveryHarness()
+        try await h.connect()
+        let published = try await h.sut.publish(audio: true)
+        XCTAssertEqual(h.sig.offerSdpCallCount, 1)
+        h.pcm.holdPublishIce = true
+        let outcome = LockedBox<Result<Void, Error>?>(nil)
+        let sut = h.sut
+        Task {
+            do {
+                try await sut.unpublish(stream: published)
+                outcome.value = .success(())
+            } catch {
+                outcome.value = .failure(error)
+            }
+        }
+        await waitFor("unpublish() waiting for the publish peer") { h.pcm.isPublishIcePending }
+        h.pcm.holdPublishIce = false
+
+        h.loseConnection()
+        await waitFor("session back") { h.state == .connected }
+        h.pcm.releasePublishIce()
+        await waitFor("unpublish() settled") { outcome.value != nil }
+
+        if case .failure(let error)? = outcome.value {
+            XCTFail("unpublish() threw \(error); it ends locally")
+        }
+        XCTAssertEqual(h.sig.offerSdpCallCount, 1, "the unpublish offer is never sent")
+        XCTAssertEqual(h.sig.refusedApplicationRequests, ["offerSdp(publish)"])
+        XCTAssertEqual(h.pcm.publishedStreamIds(), [], "the stream is no longer published")
+    }
+
+    /// hangupConnection() has passed the connected check's first step when the connection is
+    /// lost, and goes on only once the whole recovery has completed (held in the mock where the
+    /// action reads the connection it starts on). It is never sent and fails with `.notConnected`
+    /// (R-117 f).
+    func test_R117f_hangupWaitingThroughTheWholeRecoveryIsNeverSent() async throws {
+        let h = try await inACall()
+        restoreTheCall(h)
+        let held = LockedBox(false)
+        let release = LockedBox(false)
+        h.sig.currentConnectionNumberScript = {
+            guard !held.value else {
+                return
+            }
+            held.value = true
+            while !release.value {
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+        }
+        let outcome = LockedBox<Result<HangupResult, Error>?>(nil)
+        let sut = h.sut
+        Task {
+            do {
+                outcome.value = .success(try await sut.hangupConnection(endpoint: "+15551230000", type: .phoneNumber))
+            } catch {
+                outcome.value = .failure(error)
+            }
+        }
+        await waitFor("hangupConnection() reading its connection") { held.value }
+
+        h.loseConnection()
+        await waitFor("session back") { h.state == .connected && h.events.recovered.count == 1 }
+        release.value = true
+        await waitFor("hangupConnection() settled") { outcome.value != nil }
+
+        if case .success? = outcome.value {
+            XCTFail("hangupConnection() succeeded: a request from before the loss was sent after the recovery")
+        }
+        if case .failure(let error)? = outcome.value {
+            XCTAssertEqual(error as? BandwidthRTCError, .notConnected)
+        }
+        XCTAssertEqual(h.sig.hangupCalls.count, 0, "never sent")
     }
 }
