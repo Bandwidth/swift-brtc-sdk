@@ -369,7 +369,7 @@ actor SignalingClient {
             webSocket.send(.string(message)) { [weak self] error in
                 if let error {
                     Task { [weak self] in
-                        await self?.failPendingRequest(id: id, error: error)
+                        await self?.handleSendError(error, requestId: id, from: webSocket)
                     }
                 }
             }
@@ -418,6 +418,21 @@ actor SignalingClient {
         if let continuation = pendingRequests.removeValue(forKey: id) {
             continuation.resume(throwing: error)
         }
+    }
+
+    /// A request's write failed: the socket can no longer carry the session. The request fails
+    /// with the write's error, and in the same step the socket is handled as closed
+    /// (`handleReceiveError`: the other pending requests fail and the close is reported, with the
+    /// socket's close code if it has one). So a caller that judges the failed request after a call
+    /// into this client finds the loss already decided, as for a close the receive loop reports.
+    /// Nothing is done for a socket a newer connect() has replaced.
+    private func handleSendError(_ error: Error, requestId id: String, from socket: any WebSocketProtocol) {
+        failPendingRequest(id: id, error: error)
+        guard socket === webSocket else {
+            return
+        }
+        log.error("WebSocket write failed: \(error.localizedDescription)")
+        handleReceiveError(error, from: socket)
     }
 
     // MARK: - Private: WebSocket Receive Loop
