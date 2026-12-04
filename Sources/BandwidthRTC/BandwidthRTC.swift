@@ -1436,6 +1436,9 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         // any callback below is sent. A connect() made during the recovery returns before the
         // callbacks run; nothing else was waiting, every other action made during the recovery
         // failed at once.
+        // A publish() whose answer was lost with the connection waits for this completion and
+        // reads how the republish of its stream went
+        lifecycle.recordRepublishOutcome(republishError)
         let completed = lifecycle.recoveryComplete(recovery: recovery) {
             self.isConnected = true
         }
@@ -1823,6 +1826,10 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// Adds local tracks, then creates a client-initiated offer sent via offerSdp.
     /// While the SDK is recovering a lost connection this fails at once with `notConnected` and
     /// is never sent, also not after the recovery: call it again once the session is back.
+    /// When the connection is lost after the offer was sent and before the server's answer came,
+    /// the call does not fail: the recovery offers the stream again, and the call returns that
+    /// stream once the session is back. It throws `notConnected` if the session does not come back
+    /// or `disconnect()` is called meanwhile, and `publishFailed` if offering it again fails.
     public func publish(audio: Bool = true, alias: String? = nil) async throws -> RtcStream {
         // Nothing is queued during a recovery: not connected, so this fails at once and no local
         // capture starts. The application publishes again once the session is back.
@@ -1841,7 +1848,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         // Adding the track, creating the offer, and applying the answer all have to happen
         // atomically: an unpublish() (or a gateway ICE-restart offer) racing in between could
         // otherwise remove a transceiver mid-offer, or renegotiate before this track is attached.
-        let mediaStream = try await publishLock.withLock { () -> RTCMediaStream in
+        let step = try await publishLock.withLock { () -> PublishStep in
             // The wait above can outlast a loss and a whole recovery, and then ends on the
             // publishing peer the recovery built. Nothing is added to a peer unless the publish
             // is still on the connection it started on.
@@ -1870,13 +1877,28 @@ public final class BandwidthRTCClient: @unchecked Sendable {
                 pcManager.removeLocalTracks(streamId: mediaStream.streamId)
                 Logger.shared.info("publish: the connection was lost before the offer went out - not sent")
                 throw BandwidthRTCError.notConnected
+            } catch BandwidthRTCError.webSocketDisconnected {
+                // The offer was written and its connection closed before the answer came. The
+                // stream is kept: the recovery presents and republishes it like any published
+                // stream, and this call completes with it then (below, outside the lock, which the
+                // republish needs).
+                Logger.shared.info("publish: the connection was lost before the answer came - waiting for the recovery to offer the stream again")
+                return .answerLost(mediaStream)
             }
             Logger.shared.debug("Server answered publish offer")
 
             // 5. Apply the server's answer as remote description, and our offer as local description
             try await pcManager.applyPublishAnswer(localOffer: localOffer, remoteAnswer: result.sdpAnswer)
             Logger.shared.debug("Publish SDP exchange complete")
-            return mediaStream
+            return .answered(mediaStream)
+        }
+
+        let mediaStream: RTCMediaStream
+        switch step {
+        case .answered(let answered):
+            mediaStream = answered
+        case .answerLost(let kept):
+            mediaStream = try await waitForTheRepublish(of: kept, signalingClient: signalingClient)
         }
 
         var mediaTypes: [MediaType] = []
@@ -1885,6 +1907,51 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         let stream = RtcStream(mediaStream: mediaStream, mediaTypes: mediaTypes, alias: alias)
         Logger.shared.info("Published stream \(stream.streamId)")
         return stream
+    }
+
+    /// How publish()'s offer exchange ended under the publish lock.
+    private enum PublishStep {
+        /// The server answered; the stream is published.
+        case answered(RTCMediaStream)
+        /// The offer was written and its answer was lost with the connection; the stream is kept
+        /// for the recovery to offer again.
+        case answerLost(RTCMediaStream)
+    }
+
+    /// publish()'s offer was written and its answer was lost with the connection: waits for the
+    /// recovery and returns the stream once that recovery has completed, having offered it again.
+    /// Throws, taking the stream back, when the session does not come back or the application
+    /// disconnects (`notConnected`), or when the recovery's republish failed (`publishFailed`).
+    private func waitForTheRepublish(
+        of stream: RTCMediaStream,
+        signalingClient: any SignalingClientProtocol
+    ) async throws -> RTCMediaStream {
+        // The signaling client fails the waiting request and reports its socket's close in one
+        // step: once this call returns, that loss has been decided
+        _ = await signalingClient.isSocketOpen()
+        var outcome: Error?
+        do {
+            try await lifecycle.waitForRecoveryOutcome()
+            if let republishError = lifecycle.republishErrorOfLastCompletion {
+                outcome = BandwidthRTCError.publishFailed(republishError.localizedDescription)
+            } else if !isConnected || !(peerConnectionManager?.publishedStreamIds().contains(stream.streamId) ?? false) {
+                outcome = BandwidthRTCError.notConnected
+            }
+        } catch {
+            outcome = BandwidthRTCError.notConnected
+        }
+        guard let outcome else {
+            Logger.shared.info("publish: the recovery offered the stream again")
+            return stream
+        }
+        // Nothing stays captured without a handle
+        if let pcManager = peerConnectionManager {
+            await publishLock.withLock {
+                pcManager.removeLocalTracks(streamId: stream.streamId)
+            }
+        }
+        Logger.shared.info("publish: the stream kept across the loss was not offered again - \(outcome)")
+        throw outcome
     }
 
     /// Unpublish a previously published stream.

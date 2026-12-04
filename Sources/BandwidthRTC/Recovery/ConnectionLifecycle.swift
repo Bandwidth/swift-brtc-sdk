@@ -157,6 +157,9 @@ final class ConnectionLifecycle: @unchecked Sendable {
     private var readyReleasedSessionSerial: Int?
     /// The application's connect() waiting for the session's first `ready` (`waitForFirstReady()`).
     private var readyWaiter: CheckedContinuation<Void, Error>?
+    /// What the republish of the recovery that completed last failed with; nil when it offered
+    /// every published stream again (`recordRepublishOutcome`).
+    private var lastRepublishError: Error?
     /// True while a recovery attempt rebuilds the peers after `recoverSession` answered
     /// `recovered: true`: the session is resumed on that socket, so a disconnect() then sends the
     /// leave at once.
@@ -322,6 +325,22 @@ final class ConnectionLifecycle: @unchecked Sendable {
             readyWaiter = continuation
             lock.unlock()
         }
+    }
+
+    /// The outcome of a recovery's republish, recorded just before that recovery completes.
+    func recordRepublishOutcome(_ error: Error?) {
+        lock.lock()
+        lastRepublishError = error
+        lock.unlock()
+    }
+
+    /// The republish error of the recovery that completed last, if its republish failed.
+    var republishErrorOfLastCompletion: Error? {
+        lock.lock()
+        defer {
+            lock.unlock()
+        }
+        return lastRepublishError
     }
 
     /// The connect() waiting for the first `ready`, taken out; the caller holds `lock`.

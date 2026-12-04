@@ -174,7 +174,11 @@ its audio resumes through the same stream; a call that ended during the outage g
 `declineStream()`, `publish()`, `requestOutboundConnection()`) fails at once with `notConnected`;
 nothing is queued, and DTMF is dropped. An `unpublish()` made while reconnecting, or still in
 progress when the connection is lost, ends locally: the stream's tracks stop and nothing is sent.
-A `connect()` made meanwhile waits for the outcome.
+A `publish()` whose offer was sent just before the connection was lost, with no answer yet,
+does not fail: its stream is offered again by the reconnection, and `publish()` returns it once
+the session is back (it throws `notConnected` if the session cannot be recovered or you call
+`disconnect()` meanwhile, and `publishFailed` if offering it again fails). A `connect()` made
+meanwhile waits for the outcome.
 `disconnect()` returns at once, and nothing more is reported for the session.
 
 `onDisconnected` fires only when the SDK could not repair the session:
