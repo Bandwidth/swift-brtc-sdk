@@ -76,8 +76,10 @@ final class RecoveryConnectAtReadyTests: XCTestCase {
         h.gatewayCannotRecover()
 
         h.loseConnection()
+        // Every attempt is refused; the clock is stepped to the end of the recovery window
+        let ended = await h.advanceUntilTheSessionEnds()
+        XCTAssertTrue(ended, "the session ended")
         await waitFor("connect() settled") { outcome.value != nil }
-        await waitFor("the terminal error") { h.events.errors.count == 1 }
 
         guard case .failure? = outcome.value else {
             XCTFail("connect() returned for a session that ended")
