@@ -23,8 +23,8 @@ protocol SignalingClientProtocol: AnyObject, Sendable {
     func acceptStream() async throws
     func declineStream() async throws
     /// The number of the current connection: it goes up by one at every connect, the
-    /// application's and each recovery attempt's. An application action's request
-    /// (`SignalingRequestOrigin`) is refused on any connection but the one it started on.
+    /// application's and each recovery attempt's. A bound request (`SignalingRequestOrigin`) is
+    /// refused on any connection but its own.
     func currentConnectionNumber() async -> Int
 }
 

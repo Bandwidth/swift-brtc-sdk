@@ -261,7 +261,7 @@ final class MockSignalingClient: @unchecked Sendable, SignalingClientProtocol {
     /// Throws `notConnected` for an application action's request that started on another
     /// connection.
     private func refuseIfApplicationRequestNotAllowed(_ name: String) throws {
-        guard let started = SignalingRequestOrigin.applicationConnection else {
+        guard let started = SignalingRequestOrigin.boundConnection else {
             return
         }
         lock.lock()

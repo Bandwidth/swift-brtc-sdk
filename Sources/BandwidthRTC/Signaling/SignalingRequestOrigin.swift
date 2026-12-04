@@ -1,34 +1,32 @@
 import Foundation
 
-/// Marks the signaling requests an application action makes (publish, unpublish, hangup, accept,
-/// decline, an outbound request), as opposed to the SDK's own requests (setup, recovery, answers,
-/// the republish, ping), with the signaling connection the action started on.
+/// Binds a signaling request to the connection it belongs to. The signaling client numbers its
+/// connections (one more at every connect: the application's and each recovery attempt's) and
+/// refuses a bound request on any other connection, without writing it.
 ///
-/// An application action checks that the session is connected when it starts, then may await
-/// other work before it sends its request. If the connection is lost meanwhile, a recovery
-/// connects again (a new connection, with a new number). The signaling client refuses a marked
-/// request on any connection other than the one it started on, without writing it: the action
-/// fails with `notConnected` and its request is never sent, also when its wait outlasts the whole
-/// recovery. Nothing is queued across a recovery.
+/// - An application action (publish, unpublish, hangup, accept, decline, an outbound request)
+///   reads the current number before its connected check: its request is never sent after a
+///   loss, on the recovery's connection or later, also when its wait outlasts the whole recovery.
+/// - The answer to a gateway offer is bound to the connection the offer arrived on
+///   (`deliveringConnection`): an answer ready only after that connection was lost is dropped.
+/// - A setup's or recovery attempt's own requests (setMediaPreferences, recoverSession, the
+///   answers to their offers, the republish) are bound to the connection that connect returned:
+///   one still pending when that connection is lost abandons its step.
+/// - The client's own ping is bound to the connection it was started for.
+///
+/// Nothing is queued across a recovery, and nothing but a recovery's own requests goes out on its
+/// connection.
 enum SignalingRequestOrigin {
-    /// The signaling connection the application action started on (see
-    /// `SignalingClientProtocol.currentConnectionNumber()`), nil for the SDK's own requests.
-    @TaskLocal static var applicationConnection: Int?
+    /// The connection the request being made belongs to; nil for an unbound request.
+    @TaskLocal static var boundConnection: Int?
     /// Set by the signaling client while it delivers a server notification: the number of the
     /// connection the notification arrived on. An event handler reads it synchronously.
     @TaskLocal static var deliveringConnection: Int?
 
-    /// Runs `body` with its signaling requests bound to signaling connection `connection`.
-    static func boundTo<T>(_ connection: Int, _ body: () async throws -> T) async rethrows -> T {
-        return try await $applicationConnection.withValue(connection) {
-            try await body()
-        }
-    }
-
-    /// Runs `body` with its signaling requests marked as an application action's that started on
-    /// signaling connection `connection`.
-    static func applicationAction<T>(on connection: Int, _ body: () async throws -> T) async rethrows -> T {
-        return try await $applicationConnection.withValue(connection) {
+    /// Runs `body` with its signaling requests bound to signaling connection `connection` (nil:
+    /// unbound).
+    static func boundTo<T>(_ connection: Int?, _ body: () async throws -> T) async rethrows -> T {
+        return try await $boundConnection.withValue(connection) {
             try await body()
         }
     }

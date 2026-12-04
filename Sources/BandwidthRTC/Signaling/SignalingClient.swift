@@ -58,8 +58,8 @@ actor SignalingClient {
 
     // WebSocket state
     private var webSocket: (any WebSocketProtocol)?
-    /// The current connection's number: one more at every connect. An application action's
-    /// request (`SignalingRequestOrigin`) is written only on the connection it started on.
+    /// The current connection's number: one more at every connect. A bound request
+    /// (`SignalingRequestOrigin`) is written only on its own connection.
     private var connectionNumber = 0
     private var urlSession: URLSession?
     private var receiveTask: Task<Void, Never>?
@@ -348,11 +348,10 @@ actor SignalingClient {
         guard let webSocket, isConnected else {
             throw BandwidthRTCError.notConnected
         }
-        // An application action's request is sent only on the connection the action started on:
-        // after a loss it fails as if it had been made during the recovery, and is never sent,
-        // also when it reaches this point after the recovery has completed
-        if let startedOn = SignalingRequestOrigin.applicationConnection, startedOn != connectionNumber {
-            log.info("RPC \(method) from an application action refused: it started on an earlier connection")
+        // A bound request is written only on its own connection: after that connection is lost
+        // it fails with notConnected and is never sent, on a recovery's connection or later
+        if let boundTo = SignalingRequestOrigin.boundConnection, boundTo != connectionNumber {
+            log.info("RPC \(method) refused: it belongs to connection \(boundTo), the current one is \(connectionNumber)")
             throw BandwidthRTCError.notConnected
         }
 
@@ -430,7 +429,7 @@ actor SignalingClient {
                 guard let ws = await self.webSocket else { break }
                 do {
                     let message = try await ws.receive()
-                    await self.handleMessage(message)
+                    await self.handleMessage(message, from: ws)
                 } catch {
                     // Pass the socket this specific receive() call was watching, not whatever
                     // self.webSocket happens to be by the time this catch runs - a stale loop
@@ -443,7 +442,13 @@ actor SignalingClient {
         }
     }
 
-    private func handleMessage(_ message: URLSessionWebSocketTask.Message) {
+    private func handleMessage(_ message: URLSessionWebSocketTask.Message, from socket: any WebSocketProtocol) {
+        // A message read from a socket a newer connect() has replaced belongs to a connection that
+        // is gone: it is not delivered as if it came from the current one
+        guard socket === webSocket else {
+            log.debug("Ignoring a message from a WebSocket a newer connect() already replaced")
+            return
+        }
         let data: Data
         switch message {
         case .string(let text):
@@ -496,8 +501,15 @@ actor SignalingClient {
         guard let method = notification.method else { return }
         log.debug("Server notification: \(method)")
 
-        // Extract the params portion and re-encode for the handler
-        if let handler = eventHandlers[method] {
+        // Extract the params portion and re-encode for the handler. The handler runs with the
+        // number of the connection the notification arrived on (`deliveringConnection`).
+        if let registered = eventHandlers[method] {
+            let connection = connectionNumber
+            let handler: (Data) -> Void = { data in
+                SignalingRequestOrigin.$deliveringConnection.withValue(connection) {
+                    registered(data)
+                }
+            }
             if let params = notification.params {
                 if let paramsData = try? JSONSerialization.data(withJSONObject: params.value) {
                     handler(paramsData)
@@ -570,11 +582,16 @@ actor SignalingClient {
             return
         }
         let replied = PingReplyFlag()
+        // Bound to this connection: a ping that only gets to run after a newer connect() is not
+        // written on the newer connection
+        let connection = connectionNumber
         Task { [weak self] in
             // Any answer counts, an RPC error included; a request that failed without an answer
             // (the reply timeout, a dropped socket) does not
             do {
-                _ = try await self?.call(method: "ping", params: EmptyParams())
+                _ = try await SignalingRequestOrigin.boundTo(connection) {
+                    try await self?.call(method: "ping", params: EmptyParams())
+                }
                 replied.set()
             } catch BandwidthRTCError.rpcError {
                 replied.set()
@@ -595,11 +612,14 @@ actor SignalingClient {
 
     private func startDiagnosticsLoop() {
         let intervalNanoseconds = UInt64(diagnosticsFlushInterval * 1_000_000_000)
+        // The loop belongs to this connection: a flush that only gets to run after a newer
+        // connect() does not write on the newer connection (the newer one has its own loop)
+        let connection = connectionNumber
         diagnosticsTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: intervalNanoseconds)
                 guard !Task.isCancelled, let self else { break }
-                await self.flushDiagnostics()
+                await self.flushDiagnostics(onlyOn: connection)
             }
         }
     }
@@ -608,8 +628,11 @@ actor SignalingClient {
     /// an empty batch, and leaves the buffer alone while there is no socket to send it on. A failed
     /// send is logged and its batch dropped; that log only lands in the buffer for the next flush,
     /// so a failure can never trigger another send.
-    private func flushDiagnostics() async {
+    private func flushDiagnostics(onlyOn connection: Int? = nil) async {
         guard isConnected, webSocket != nil else { return }
+        if let connection, connection != connectionNumber {
+            return
+        }
         let logs = diagnostics.drain()
         guard !logs.isEmpty else { return }
 
