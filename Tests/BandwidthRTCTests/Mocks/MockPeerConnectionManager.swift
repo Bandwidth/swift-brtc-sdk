@@ -236,8 +236,36 @@ final class MockPeerConnectionManager: @unchecked Sendable, PeerConnectionManage
         return retainedStreamCount
     }
 
+    /// When true, waitForPublishIceConnected waits for `releasePublishIce`.
+    var holdPublishIce = false
+    private var pendingPublishIce: CheckedContinuation<Void, Never>?
+
+    var isPublishIcePending: Bool {
+        iceHoldLock.lock()
+        defer {
+            iceHoldLock.unlock()
+        }
+        return pendingPublishIce != nil
+    }
+
+    /// Lets a held waitForPublishIceConnected return.
+    func releasePublishIce() {
+        iceHoldLock.lock()
+        let pending = pendingPublishIce
+        pendingPublishIce = nil
+        iceHoldLock.unlock()
+        pending?.resume()
+    }
+
     func waitForPublishIceConnected() async throws {
         waitForPublishIceConnectedCallCount += 1
+        if holdPublishIce {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                iceHoldLock.lock()
+                pendingPublishIce = continuation
+                iceHoldLock.unlock()
+            }
+        }
         if let error = shouldThrowOnWaitForIce { throw error }
         if waitForIceDelayMs > 0 {
             try? await Task.sleep(nanoseconds: waitForIceDelayMs * 1_000_000)

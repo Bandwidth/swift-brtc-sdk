@@ -400,4 +400,72 @@ final class SignalingClientTests: XCTestCase {
         let closeInfo = try JSONDecoder().decode(WebSocketCloseInfo.self, from: receivedData ?? Data())
         XCTAssertNil(closeInfo.closeCode)
     }
+
+    // MARK: - Application requests on a recovery connection (R-117)
+
+    /// On a recovery connection (`recover=<n>`), an application action's request is refused with
+    /// `notConnected` and nothing is written, until the recovery has completed
+    /// (`allowApplicationRequests()`). The SDK's own requests (recoverSession) are written.
+    func test_R117e_applicationRequestOnARecoveryConnectionIsNeverWrittenBeforeTheRecoveryCompletes() async throws {
+        let mockWS = MockWebSocket()
+        let sut = SignalingClient { _ in (mockWS, nil) }
+        let connectTask = Task {
+            try await sut.connect(authParams: self.validAuthParams, options: nil, recoverAttempt: 2)
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        connectTask.cancel()
+
+        // The SDK's own first request on the recovery connection
+        let recoverTask = Task {
+            _ = try? await sut.recoverSession(params: RecoverSessionParams(attempt: 2, publishStreamIds: [], subscribeStreams: []))
+        }
+        // An application action's request that reaches the client now
+        let refused = LockedBox<Error?>(nil)
+        let appTask = Task {
+            do {
+                _ = try await SignalingRequestOrigin.applicationAction {
+                    try await sut.offerSdp(sdpOffer: "app-offer", peerType: "publish")
+                }
+            } catch {
+                refused.value = error
+            }
+        }
+        await waitFor("recoverSession written") { mockWS.sentStrings().contains(where: { $0.contains("\"recoverSession\"") }) }
+        await waitFor("the application request settled") { refused.value != nil }
+
+        XCTAssertEqual(refused.value as? BandwidthRTCError, .notConnected)
+        XCTAssertFalse(mockWS.sentStrings().contains(where: { $0.contains("\"offerSdp\"") }), "nothing of the application's written")
+
+        // Once the recovery has completed, the same request is written
+        await sut.allowApplicationRequests()
+        let laterTask = Task {
+            _ = try? await SignalingRequestOrigin.applicationAction {
+                try await sut.offerSdp(sdpOffer: "app-offer", peerType: "publish")
+            }
+        }
+        await waitFor("the application request written") { mockWS.sentStrings().contains(where: { $0.contains("\"offerSdp\"") }) }
+
+        await sut.abandon()
+        _ = await recoverTask.value
+        _ = await appTask.value
+        _ = await laterTask.value
+    }
+
+    /// The application's own connect allows application requests at once.
+    func test_R117e_applicationRequestOnTheApplicationsConnectionIsWritten() async throws {
+        let mockWS = MockWebSocket()
+        let sut = SignalingClient { _ in (mockWS, nil) }
+        let connectTask = Task { try await sut.connect(authParams: self.validAuthParams, options: nil) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        connectTask.cancel()
+
+        let appTask = Task {
+            _ = try? await SignalingRequestOrigin.applicationAction {
+                try await sut.offerSdp(sdpOffer: "app-offer", peerType: "publish")
+            }
+        }
+        await waitFor("the application request written") { mockWS.sentStrings().contains(where: { $0.contains("\"offerSdp\"") }) }
+        await sut.abandon()
+        _ = await appTask.value
+    }
 }

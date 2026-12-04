@@ -229,4 +229,61 @@ final class RecoveryNothingQueuedTests: XCTestCase {
         XCTAssertEqual(h.pcm.publishedStreamIds(), [published.streamId])
         XCTAssertEqual(h.sig.offerSdpCallCount, 1)
     }
+
+    // MARK: - (e) an action that started before the loss
+
+    /// connect() has returned (before the session's first `ready`), and the application's
+    /// publish() has passed its check and is waiting for the publish peer when the connection is
+    /// lost. The recovery connects again and sends recoverSession. When the publish then goes on,
+    /// its offer is not sent on the recovery's connection: publish() fails with `.notConnected`,
+    /// its local capture is stopped, and nothing but the recovery's own requests goes out until
+    /// the recovery has completed (R-117, R-14 b).
+    func test_R117e_R14b_publishInFlightAcrossTheLossIsNeverSentOnTheRecoveryConnection() async throws {
+        let h = RecoveryHarness()
+        try await h.connect()
+        XCTAssertEqual(h.events.readyCount, 0, "connect() returned before the session's ready")
+        h.pcm.holdPublishIce = true
+        let outcome = LockedBox<Result<RtcStream, Error>?>(nil)
+        let sut = h.sut
+        Task {
+            do {
+                outcome.value = .success(try await sut.publish(audio: true))
+            } catch {
+                outcome.value = .failure(error)
+            }
+        }
+        await waitFor("publish() waiting for the publish peer") { h.pcm.isPublishIcePending }
+        // The recovery's own rebuild must not wait on this hold
+        h.pcm.holdPublishIce = false
+        h.sig.holdRecoverSession = true
+
+        h.loseConnection()
+        await waitFor("recoverSession sent on the recovery connection") { h.sig.isRecoverSessionPending }
+        h.pcm.releasePublishIce()
+        await waitFor("publish() settled") { outcome.value != nil }
+
+        switch outcome.value {
+        case .failure(let error as BandwidthRTCError)?:
+            XCTAssertEqual(error, .notConnected, "the not-connected error, never a decoding error")
+        case .failure(let error)?:
+            XCTFail("publish() failed with \(error); expected notConnected")
+        case .success?:
+            XCTFail("publish() succeeded: its offer was sent on the recovery connection")
+        case nil:
+            XCTFail("publish() never settled")
+        }
+        XCTAssertEqual(h.sig.offerSdpCallCount, 0, "no offerSdp written on the recovery connection")
+        XCTAssertEqual(h.sig.refusedApplicationRequests, ["offerSdp(publish)"])
+        XCTAssertEqual(h.pcm.publishedStreamIds(), [], "its local capture is stopped")
+
+        h.sig.releaseRecoverSession(with: .success(RecoveryHarness.recoveredResult()))
+        await waitFor("session back") { h.state == .connected }
+        XCTAssertEqual(h.sig.offerSdpCallCount, 0, "nothing published, nothing offered again")
+        XCTAssertEqual(h.events.errors, [])
+
+        // Once the recovery has completed, a publish goes out at once
+        let published = try await h.sut.publish(audio: true)
+        XCTAssertEqual(h.sig.offerSdpCallCount, 1)
+        XCTAssertEqual(h.pcm.publishedStreamIds(), [published.streamId])
+    }
 }

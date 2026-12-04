@@ -228,6 +228,55 @@ final class MockSignalingClient: @unchecked Sendable, SignalingClientProtocol {
     /// Runs inside offerSdp after it is counted; throw from it to fail that offer.
     var offerSdpScript: (@Sendable () async throws -> Void)?
 
+    // MARK: - Application requests on a recovery connection
+
+    /// Models the real client: a recovery connect refuses the requests of application actions
+    /// (`SignalingRequestOrigin`) until `allowApplicationRequests()`; the application's connect
+    /// allows them. A refused request is not counted as sent; it is listed here and fails with
+    /// `notConnected`.
+    private var applicationRequestsAllowedStorage = true
+    private var refusedApplicationRequestsStorage: [String] = []
+    private var allowApplicationRequestsCallCountStorage = 0
+
+    var allowApplicationRequestsCallCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return allowApplicationRequestsCallCountStorage
+    }
+
+    var refusedApplicationRequests: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return refusedApplicationRequestsStorage
+    }
+
+    func allowApplicationRequests() async {
+        lock.lock()
+        applicationRequestsAllowedStorage = true
+        allowApplicationRequestsCallCountStorage += 1
+        let callLog = onCall
+        lock.unlock()
+        callLog?("allowApplicationRequests")
+    }
+
+    /// Throws `notConnected` for an application action's request the current connection refuses.
+    private func refuseIfApplicationRequestNotAllowed(_ name: String) throws {
+        guard SignalingRequestOrigin.isApplicationAction else {
+            return
+        }
+        lock.lock()
+        let allowed = applicationRequestsAllowedStorage
+        if !allowed {
+            refusedApplicationRequestsStorage.append(name)
+        }
+        let callLog = onCall
+        lock.unlock()
+        if !allowed {
+            callLog?("refused:\(name)")
+            throw BandwidthRTCError.notConnected
+        }
+    }
+
     // MARK: - Internal event handlers
 
     private var eventHandlers: [String: @Sendable (Data) -> Void] = [:]
@@ -238,6 +287,7 @@ final class MockSignalingClient: @unchecked Sendable, SignalingClientProtocol {
         lock.lock()
         connectCalledCountStorage += 1
         connectRecoverAttemptsStorage.append(recoverAttempt)
+        applicationRequestsAllowedStorage = (recoverAttempt == nil)
         let error = shouldThrowOnConnect
         let delay = connectDelayMs
         let script = connectScript
@@ -397,6 +447,7 @@ final class MockSignalingClient: @unchecked Sendable, SignalingClientProtocol {
     }
 
     func offerSdp(sdpOffer: String, peerType: String) async throws -> OfferSdpResult {
+        try refuseIfApplicationRequestNotAllowed("offerSdp(\(peerType))")
         lock.lock()
         let error = shouldThrowOnOfferSdp
         let result = offerSdpResult
@@ -456,6 +507,7 @@ final class MockSignalingClient: @unchecked Sendable, SignalingClientProtocol {
     }
 
     func requestOutboundConnection(id: String, type: EndpointType) async throws -> OutboundConnectionResult {
+        try refuseIfApplicationRequestNotAllowed("requestOutboundConnection")
         lock.lock()
         requestOutboundCallsStorage.append((id: id, type: type))
         let result = requestOutboundResult
@@ -483,6 +535,7 @@ final class MockSignalingClient: @unchecked Sendable, SignalingClientProtocol {
     }
 
     func hangupConnection(endpoint: String, type: EndpointType) async throws -> HangupResult {
+        try refuseIfApplicationRequestNotAllowed("hangupConnection")
         lock.lock()
         hangupCallsStorage.append((endpoint: endpoint, type: type))
         let result = hangupResult
@@ -495,6 +548,7 @@ final class MockSignalingClient: @unchecked Sendable, SignalingClientProtocol {
     }
 
     func acceptStream() async throws {
+        try refuseIfApplicationRequestNotAllowed("acceptStream")
         lock.lock()
         acceptStreamCallCountStorage += 1
         let error = shouldThrowOnAcceptStream
@@ -505,6 +559,7 @@ final class MockSignalingClient: @unchecked Sendable, SignalingClientProtocol {
     }
 
     func declineStream() async throws {
+        try refuseIfApplicationRequestNotAllowed("declineStream")
         lock.lock()
         declineStreamCallCountStorage += 1
         let error = shouldThrowOnDeclineStream
