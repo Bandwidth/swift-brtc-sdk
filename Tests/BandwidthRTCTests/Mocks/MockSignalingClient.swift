@@ -230,6 +230,8 @@ final class MockSignalingClient: @unchecked Sendable, SignalingClientProtocol {
     private var pendingAnswerSdp: CheckedContinuation<Void, Error>?
     /// Runs inside offerSdp after it is counted; throw from it to fail that offer.
     var offerSdpScript: (@Sendable () async throws -> Void)?
+    /// Runs inside hangupConnection after it is recorded, before its result (or error) returns.
+    var hangupScript: (@Sendable () async throws -> Void)?
 
     // MARK: - Application requests tied to their connection
 
@@ -554,8 +556,12 @@ final class MockSignalingClient: @unchecked Sendable, SignalingClientProtocol {
         let result = hangupResult
         let error = shouldThrowOnHangup
         let callLog = onCall
+        let script = hangupScript
         lock.unlock()
         callLog?("hangupConnection")
+        if let script {
+            try await script()
+        }
         if let error { throw error }
         return result
     }
