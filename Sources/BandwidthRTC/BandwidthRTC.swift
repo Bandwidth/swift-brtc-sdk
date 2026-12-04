@@ -1399,6 +1399,10 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         // any callback below is sent. A connect() made during the recovery returns before the
         // callbacks run; nothing else was waiting, every other action made during the recovery
         // failed at once.
+        // The application's requests may go out on this connection from here on (a recovery
+        // connection refuses them until now, so an action that passed its check before the loss
+        // is never sent during the recovery)
+        await signaling?.allowApplicationRequests()
         let completed = lifecycle.recoveryComplete(recovery: recovery) {
             self.isConnected = true
         }
@@ -1807,8 +1811,20 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             let localOffer = try await pcManager.createPublishOffer()
             Logger.shared.debug("Created publish offer with local tracks")
 
-            // 4. Send the offer to the server via offerSdp — server returns an SDP answer
-            let result = try await signalingClient.offerSdp(sdpOffer: localOffer, peerType: "publish")
+            // 4. Send the offer to the server via offerSdp — server returns an SDP answer. Marked
+            //    as the application's request: if the connection was lost after the check above
+            //    and a recovery has connected again, it is refused (notConnected) and never sent,
+            //    and the capture started for it stops.
+            let result: OfferSdpResult
+            do {
+                result = try await SignalingRequestOrigin.applicationAction {
+                    try await signalingClient.offerSdp(sdpOffer: localOffer, peerType: "publish")
+                }
+            } catch BandwidthRTCError.notConnected {
+                pcManager.removeLocalTracks(streamId: mediaStream.streamId)
+                Logger.shared.info("publish: the connection was lost before the offer went out - not sent")
+                throw BandwidthRTCError.notConnected
+            }
             Logger.shared.debug("Server answered publish offer")
 
             // 5. Apply the server's answer as remote description, and our offer as local description
@@ -1863,9 +1879,18 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             try await pcManager.waitForPublishIceConnected()
             try await publishLock.withLock {
                 let localOffer = try await pcManager.createPublishOffer()
-                let result = try await signalingClient.offerSdp(sdpOffer: localOffer, peerType: "publish")
+                let result = try await SignalingRequestOrigin.applicationAction {
+                    try await signalingClient.offerSdp(sdpOffer: localOffer, peerType: "publish")
+                }
                 try await pcManager.applyPublishAnswer(localOffer: localOffer, remoteAnswer: result.sdpAnswer)
             }
+        } catch BandwidthRTCError.notConnected {
+            // The connection was lost after the check above and a recovery has connected again:
+            // the offer is not sent there. The tracks are already stopped and removed, so the
+            // recovery does not offer the stream again: the same outcome as an unpublish made
+            // while not connected.
+            Logger.shared.info("Unpublished stream \(stream.streamId) locally (the connection was lost before the offer went out)")
+            return
         } catch {
             throw BandwidthRTCError.unpublishRenegotiationFailed("\(error)")
         }
@@ -1926,7 +1951,9 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         // During a recovery: not connected, so this fails at once and is never sent
         guard let sig = signaling, isConnected else { throw BandwidthRTCError.notConnected }
         hasActiveCall = true
-        return try await sig.requestOutboundConnection(id: id, type: type)
+        return try await SignalingRequestOrigin.applicationAction {
+            try await sig.requestOutboundConnection(id: id, type: type)
+        }
     }
 
     /// Hang up a connection.
@@ -1936,7 +1963,9 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         // During a recovery: not connected, so this fails at once and is never sent
         guard let sig = signaling, isConnected else { throw BandwidthRTCError.notConnected }
         Logger.shared.info("hangupConnection called (endpoint=\(endpoint), type=\(type))")
-        let result = try await sig.hangupConnection(endpoint: endpoint, type: type)
+        let result = try await SignalingRequestOrigin.applicationAction {
+            try await sig.hangupConnection(endpoint: endpoint, type: type)
+        }
         Logger.shared.info("hangupConnection succeeded (result=\(result.result ?? "nil")) — clearing active call")
         hasActiveCall = false
         return result
@@ -1950,7 +1979,9 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         // During a recovery: not connected, so this fails at once and is never sent
         guard let sig = signaling, isConnected else { throw BandwidthRTCError.notConnected }
         Logger.shared.info("acceptStream called")
-        try await sig.acceptStream()
+        try await SignalingRequestOrigin.applicationAction {
+            try await sig.acceptStream()
+        }
         Logger.shared.debug("acceptStream succeeded")
     }
 
@@ -1962,7 +1993,9 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         // During a recovery: not connected, so this fails at once and is never sent
         guard let sig = signaling, isConnected else { throw BandwidthRTCError.notConnected }
         Logger.shared.info("declineStream called")
-        try await sig.declineStream()
+        try await SignalingRequestOrigin.applicationAction {
+            try await sig.declineStream()
+        }
         Logger.shared.debug("declineStream succeeded")
     }
 

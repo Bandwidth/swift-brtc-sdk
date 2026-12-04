@@ -58,6 +58,11 @@ actor SignalingClient {
 
     // WebSocket state
     private var webSocket: (any WebSocketProtocol)?
+    /// Whether an application action's request (`SignalingRequestOrigin`) may be written on the
+    /// current connection. True on the application's connect. False on a recovery connect until
+    /// the recovery has completed (`allowApplicationRequests()`): on that connection nothing but
+    /// the recovery's own requests goes out before then.
+    private var applicationRequestsAllowed = true
     private var urlSession: URLSession?
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
@@ -171,6 +176,7 @@ actor SignalingClient {
 
         self.urlSession = session
         self.webSocket = ws
+        self.applicationRequestsAllowed = (recoverAttempt == nil)
         self.isConnected = true
 
         // Start receiving messages
@@ -210,6 +216,7 @@ actor SignalingClient {
     }
 
     func allowApplicationRequests() {
+        applicationRequestsAllowed = true
     }
 
     /// Drops the socket without telling the gateway anything: no `leave`, so the session can still
@@ -339,6 +346,12 @@ actor SignalingClient {
 
     private func call<P: Encodable>(method: String, params: P) async throws -> AnyCodable? {
         guard let webSocket, isConnected else {
+            throw BandwidthRTCError.notConnected
+        }
+        // An application action that passed its own check before the connection was lost is not
+        // sent on a recovery's connection: it fails as if it had been made during the recovery
+        if SignalingRequestOrigin.isApplicationAction, !applicationRequestsAllowed {
+            log.info("RPC \(method) from an application action refused: the session is recovering")
             throw BandwidthRTCError.notConnected
         }
 

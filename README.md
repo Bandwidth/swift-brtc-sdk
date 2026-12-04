@@ -119,7 +119,10 @@ final call stats, whose result is delivered on the main queue; if the main threa
 that read gives up after its own timeout and `disconnect()` completes after a short delay.
 
 `onReady` is called once per session, at the first `ready` the gateway sends for it; it is not
-called again after a reconnection.
+called again after a reconnection. `connect()` returns once the session is set up, which can be
+before `onReady`; `publish()` and the other actions can be called as soon as `connect()` has
+returned. An action whose request has not gone out when the connection is lost fails with
+`notConnected` and is not sent later.
 
 ### Where each callback is called
 
