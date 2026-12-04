@@ -369,7 +369,7 @@ actor SignalingClient {
             webSocket.send(.string(message)) { [weak self] error in
                 if let error {
                     Task { [weak self] in
-                        await self?.handleSendError(error, requestId: id, from: webSocket)
+                        await self?.handleSendError(error, requestId: id, method: method, from: webSocket)
                     }
                 }
             }
@@ -421,13 +421,16 @@ actor SignalingClient {
     }
 
     /// A request's write failed: the socket can no longer carry the session. The request fails
-    /// with the write's error, and in the same step the socket is handled as closed
-    /// (`handleReceiveError`: the other pending requests fail and the close is reported, with the
-    /// socket's close code if it has one). So a caller that judges the failed request after a call
-    /// into this client finds the loss already decided, as for a close the receive loop reports.
-    /// Nothing is done for a socket a newer connect() has replaced.
-    private func handleSendError(_ error: Error, requestId id: String, from socket: any WebSocketProtocol) {
-        failPendingRequest(id: id, error: error)
+    /// with `notConnected`, the SDK's signal to an application action that the connection is
+    /// gone and the action can be made again once the session is back; only the setup's
+    /// setMediaPreferences keeps the write's own error, which connect() throws as it always has.
+    /// In the same step the socket is handled as closed (`handleReceiveError`: the other pending
+    /// requests fail and the close is reported, with the socket's close code if it has one). So a
+    /// caller that judges the failed request after a call into this client finds the loss already
+    /// decided, as for a close the receive loop reports. A socket a newer connect() has replaced
+    /// is not handled as closed.
+    private func handleSendError(_ error: Error, requestId id: String, method: String, from socket: any WebSocketProtocol) {
+        failPendingRequest(id: id, error: method == "setMediaPreferences" ? error : BandwidthRTCError.notConnected)
         guard socket === webSocket else {
             return
         }
