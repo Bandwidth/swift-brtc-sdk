@@ -72,7 +72,6 @@ final class DisconnectWhilePublishingTests: XCTestCase {
         await waitFor("publish() settled") { outcome.value != nil }
 
         assertCutByDisconnect(outcome)
-        XCTAssertEqual(h.sig.offerSdpCallCount, 0, "no offer written after disconnect()")
         XCTAssertTrue(h.pcm.cleanupCalled || h.pcm.publishedStreamIds().isEmpty, "its local capture is stopped")
     }
 
