@@ -415,27 +415,33 @@ final class FacadeLoopbackTests: XCTestCase {
         return sdp.components(separatedBy: CharacterSet.newlines).filter { $0.hasPrefix("m=audio") }.count
     }
 
-    /// R-117 f on the real manager: a publish that fails before its offer goes out leaves the
-    /// publishing peer as it was. Replays what such a publish does to an answered publishing
-    /// peer: its track is added, then taken back when the offer is not sent, and the
-    /// application's retry adds a track. The retry's offer has exactly one audio section, the
-    /// one the gateway's publish offer set up.
-    func test_R117f_publishTakenBackBeforeItsOfferLeavesTheNextPublishWithOneAudioSection() async throws {
+    /// R-117 f on the real manager, in the order a publish held across a recovery now sees: the
+    /// session's publishing peer is answered, the recovery builds a new pair and answers the
+    /// recovered publish offer on it, the held publish fails without a step on any peer, and the
+    /// application's retry adds its track. The retry's offer has exactly one audio section, the
+    /// one the recovered publish offer set up.
+    func test_R117f_retryAfterAPublishHeldAcrossARecoveryOffersOneAudioSection() async throws {
         let manager = PeerConnectionManager(options: nil, audioDevice: nil)
         defer {
             manager.cleanup()
         }
         try manager.resetPeerConnections()
-        let gateway = try makeGatewayPublishSide()
-        let gatewayOffer = try await makeOffer(from: gateway)
-        let answer = try await manager.answerInitialOffer(sdpOffer: gatewayOffer.sdp, pcType: .publish)
-        try await apply(RTCSessionDescription(type: .answer, sdp: answer), to: gateway, local: false)
 
-        // A publish that fails before its offer goes out: its track is taken back
-        let failed = manager.addLocalTracks(audio: true)
-        XCTAssertTrue(manager.removeLocalTracks(streamId: failed.streamId))
+        // The session before the loss: the publish offer answered
+        let firstGateway = try makeGatewayPublishSide()
+        let firstOffer = try await makeOffer(from: firstGateway)
+        let firstAnswer = try await manager.answerInitialOffer(sdpOffer: firstOffer.sdp, pcType: .publish)
+        try await apply(RTCSessionDescription(type: .answer, sdp: firstAnswer), to: firstGateway, local: false)
 
-        // The application's retry
+        // The recovery: a new pair, and the recovered publish offer answered on it
+        try manager.beginPeerReplacement()
+        let newGateway = try makeGatewayPublishSide()
+        let recoveredOffer = try await makeOffer(from: newGateway)
+        let recoveredAnswer = try await manager.answerInitialOffer(sdpOffer: recoveredOffer.sdp, pcType: .publish)
+        try await apply(RTCSessionDescription(type: .answer, sdp: recoveredAnswer), to: newGateway, local: false)
+        manager.closeRetiredPeerConnections()
+
+        // The held publish took no step on a peer; the application's retry
         let retried = manager.addLocalTracks(audio: true)
         let offer = try await manager.createPublishOffer()
         XCTAssertEqual(audioSectionCount(offer), 1, "the retry's offer has one audio section:\n\(offer)")

@@ -7,6 +7,8 @@ import Foundation
 /// - An application action (publish, unpublish, hangup, accept, decline, an outbound request)
 ///   reads the current number before its connected check: its request is never sent after a
 ///   loss, on the recovery's connection or later, also when its wait outlasts the whole recovery.
+///   publish() and unpublish() also check the number again after their wait for the publishing
+///   peer: once it has changed they take no step on a peer.
 /// - The answer to a gateway offer is bound to the connection the offer arrived on
 ///   (`deliveringConnection`): an answer ready only after that connection was lost is dropped.
 /// - A setup's or recovery attempt's own requests (setMediaPreferences, recoverSession, the

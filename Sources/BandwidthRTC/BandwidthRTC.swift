@@ -1828,6 +1828,14 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         // atomically: an unpublish() (or a gateway ICE-restart offer) racing in between could
         // otherwise remove a transceiver mid-offer, or renegotiate before this track is attached.
         let mediaStream = try await publishLock.withLock { () -> RTCMediaStream in
+            // The wait above can outlast a loss and a whole recovery, and then ends on the
+            // publishing peer the recovery built. Nothing is added to a peer unless the publish
+            // is still on the connection it started on.
+            guard await isStillOnItsConnection(signalingClient, connection) else {
+                Logger.shared.info("publish: the connection was lost while waiting for the publishing peer - nothing added")
+                throw BandwidthRTCError.notConnected
+            }
+
             // 2. Add local audio track to the publishing peer connection
             let mediaStream = pcManager.addLocalTracks(audio: audio)
 
@@ -1838,7 +1846,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             // 4. Send the offer to the server via offerSdp — server returns an SDP answer. Marked
             //    as the application's request: if the connection was lost after the check above
             //    and a recovery has connected again, it is refused (notConnected) and never sent,
-            //    and the capture started for it stops.
+            //    and the track added for it is taken back.
             let result: OfferSdpResult
             do {
                 result = try await SignalingRequestOrigin.boundTo(connection) {
@@ -1902,6 +1910,11 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             // not blocked - this wait can take up to 10s.
             try await pcManager.waitForPublishIceConnected()
             try await publishLock.withLock {
+                // The wait can outlast a loss and a whole recovery: no offer is made on the
+                // publishing peer the recovery built
+                guard await isStillOnItsConnection(signalingClient, connection) else {
+                    throw BandwidthRTCError.notConnected
+                }
                 let localOffer = try await pcManager.createPublishOffer()
                 let result = try await SignalingRequestOrigin.boundTo(connection) {
                     try await signalingClient.offerSdp(sdpOffer: localOffer, peerType: "publish")
@@ -1909,10 +1922,9 @@ public final class BandwidthRTCClient: @unchecked Sendable {
                 try await pcManager.applyPublishAnswer(localOffer: localOffer, remoteAnswer: result.sdpAnswer)
             }
         } catch BandwidthRTCError.notConnected {
-            // The connection was lost after the check above and a recovery has connected again:
-            // the offer is not sent there. The tracks are already stopped and removed, so the
-            // recovery does not offer the stream again: the same outcome as an unpublish made
-            // while not connected.
+            // The connection was lost after the check above: no offer is made or sent after it.
+            // The tracks are already stopped and removed, so the recovery does not offer the
+            // stream again: the same outcome as an unpublish made while not connected.
             Logger.shared.info("Unpublished stream \(stream.streamId) locally (the connection was lost before the offer went out)")
             return
         } catch {
@@ -1981,6 +1993,16 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             throw BandwidthRTCError.notConnected
         }
         return (sig, connection)
+    }
+
+    /// Whether an application action that started on `connection` of `signalingClient` is still
+    /// on it: the session is connected, on the same signaling client and connection. publish()
+    /// and unpublish() check it after their wait for the publishing peer, before any step on a
+    /// peer: an action that waited across a loss would otherwise act on the peers a recovery
+    /// built.
+    private func isStillOnItsConnection(_ signalingClient: any SignalingClientProtocol, _ connection: Int) async -> Bool {
+        let current = await signalingClient.currentConnectionNumber()
+        return isConnected && signaling === signalingClient && current == connection
     }
 
     /// Request an outbound connection to a phone number, endpoint, or call ID.
