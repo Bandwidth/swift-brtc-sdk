@@ -47,3 +47,18 @@ public struct RtcStream: Sendable {
         mediaStream.streamId
     }
 }
+
+/// Two values are equal when they are the same stream: the same stream id and the same
+/// `RTCMediaStream` object. For a remote call stream that object is owned by the SDK and stays the
+/// same for the life of the call, including across a recovered connection, so the value the
+/// application got from `onStreamAvailable` compares equal to the one in `onStreamRecovered`.
+extension RtcStream: Equatable, Hashable {
+    public static func == (lhs: RtcStream, rhs: RtcStream) -> Bool {
+        return lhs.streamId == rhs.streamId && lhs.mediaStream === rhs.mediaStream
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(streamId)
+        hasher.combine(ObjectIdentifier(mediaStream))
+    }
+}

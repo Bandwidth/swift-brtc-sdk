@@ -575,4 +575,38 @@ final class PeerConnectionManagerTests: XCTestCase {
         XCTAssertTrue(description.contains("4321"))
         XCTAssertTrue(description.contains("8765"))
     }
+
+    // MARK: - Peer replacement during a recovery
+
+    /// A pair built by a recovery attempt that never completed stays open when the next attempt
+    /// builds its own: its remote track may already be in an application's stream. Every retired
+    /// pair closes once a recovery succeeds, and the current pair stays open.
+    func testUnfinishedReplacementPairStaysOpenUntilARecoverySucceeds() throws {
+        let manager = PeerConnectionManager(options: nil, audioDevice: nil)
+        defer {
+            manager.cleanup()
+        }
+        try manager.resetPeerConnections()
+        let original = [manager.publishingPC, manager.subscribingPC].compactMap { $0 }
+        XCTAssertEqual(original.count, 2)
+
+        try manager.beginPeerReplacement()
+        let firstAttempt = [manager.publishingPC, manager.subscribingPC].compactMap { $0 }
+        XCTAssertEqual(firstAttempt.count, 2)
+        try manager.beginPeerReplacement()
+        let secondAttempt = [manager.publishingPC, manager.subscribingPC].compactMap { $0 }
+
+        for pc in original + firstAttempt {
+            XCTAssertNotEqual(pc.signalingState, .closed, "a retired pair stays open until a recovery succeeds")
+        }
+
+        manager.closeRetiredPeerConnections()
+
+        for pc in original + firstAttempt {
+            XCTAssertEqual(pc.signalingState, .closed)
+        }
+        for pc in secondAttempt {
+            XCTAssertNotEqual(pc.signalingState, .closed)
+        }
+    }
 }

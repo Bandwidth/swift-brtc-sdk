@@ -77,6 +77,55 @@ final class SignalingClientTests: XCTestCase {
         }
     }
 
+    // MARK: - Connection — uniqueId
+
+    private func uniqueIdOf(_ url: URL) -> String? {
+        return URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems?.first(where: { $0.name == "uniqueId" })?.value
+    }
+
+    func testUniqueIdIsStableAcrossConnectsOnSameClient() async throws {
+        var capturedURLs: [URL] = []
+        let sut = SignalingClient { url in
+            capturedURLs.append(url)
+            return (MockWebSocket(), nil)
+        }
+
+        try await sut.connect(authParams: validAuthParams, options: nil)
+        await sut.disconnect()
+        try await sut.connect(authParams: validAuthParams, options: nil)
+        await sut.disconnect()
+
+        XCTAssertEqual(capturedURLs.count, 2)
+        guard capturedURLs.count == 2 else {
+            return
+        }
+        XCTAssertNotNil(uniqueIdOf(capturedURLs[0]))
+        XCTAssertEqual(
+            uniqueIdOf(capturedURLs[0]),
+            uniqueIdOf(capturedURLs[1]),
+            "uniqueId must be reused on every connect of the same client"
+        )
+    }
+
+    func testUniqueIdPassedToInitIsUsedByEveryClient() async throws {
+        var capturedURLs: [URL] = []
+        let factory: (URL) -> (any WebSocketProtocol, URLSession?) = { url in
+            capturedURLs.append(url)
+            return (MockWebSocket(), nil)
+        }
+
+        // BandwidthRTCClient builds a fresh SignalingClient per session, handing each the same id
+        let first = SignalingClient(webSocketFactory: factory, uniqueId: "instance-id")
+        try await first.connect(authParams: validAuthParams, options: nil)
+        await first.disconnect()
+        let second = SignalingClient(webSocketFactory: factory, uniqueId: "instance-id")
+        try await second.connect(authParams: validAuthParams, options: nil)
+        await second.disconnect()
+
+        XCTAssertEqual(capturedURLs.compactMap { uniqueIdOf($0) }, ["instance-id", "instance-id"])
+    }
+
     // MARK: - Disconnect
 
     func testDisconnectSetsNotConnected() async throws {
@@ -350,5 +399,86 @@ final class SignalingClientTests: XCTestCase {
 
         let closeInfo = try JSONDecoder().decode(WebSocketCloseInfo.self, from: receivedData ?? Data())
         XCTAssertNil(closeInfo.closeCode)
+    }
+
+    // MARK: - Application requests in flight across a loss (R-117 f)
+
+    /// An application action's request is tied to the connection it started on: after the
+    /// client has connected again (a recovery connect), it is refused with `notConnected` and
+    /// nothing is written, also when it reaches the client much later. A request that started on
+    /// the current connection is written.
+    func test_R117f_applicationRequestFromAnEarlierConnectionIsNeverWritten() async throws {
+        let mockWS = MockWebSocket()
+        let sut = SignalingClient { _ in (mockWS, nil) }
+        let first = Task { try await sut.connect(authParams: self.validAuthParams, options: nil) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        first.cancel()
+        let startedOn = await sut.currentConnectionNumber()
+
+        await sut.abandon()
+        let second = Task { try await sut.connect(authParams: self.validAuthParams, options: nil, recoverAttempt: 2) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        second.cancel()
+        let current = await sut.currentConnectionNumber()
+        XCTAssertNotEqual(startedOn, current, "each connect is a new connection")
+
+        let refused = LockedBox<Error?>(nil)
+        let stale = Task {
+            do {
+                _ = try await SignalingRequestOrigin.boundTo(startedOn) {
+                    try await sut.offerSdp(sdpOffer: "stale-offer", peerType: "publish")
+                }
+            } catch {
+                refused.value = error
+            }
+        }
+        await waitFor("the request from the earlier connection settled") { refused.value != nil }
+        XCTAssertEqual(refused.value as? BandwidthRTCError, .notConnected)
+        XCTAssertFalse(mockWS.sentStrings().contains(where: { $0.contains("stale-offer") }), "nothing written")
+
+        await sut.abandon()
+        _ = await stale.value
+    }
+
+    /// A request marked with the connection it is made on is written.
+    func test_R117f_applicationRequestOnTheConnectionItStartedOnIsWritten() async throws {
+        let mockWS = MockWebSocket()
+        let sut = SignalingClient { _ in (mockWS, nil) }
+        let connectTask = Task { try await sut.connect(authParams: self.validAuthParams, options: nil) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        connectTask.cancel()
+        let current = await sut.currentConnectionNumber()
+
+        let appTask = Task {
+            _ = try? await SignalingRequestOrigin.boundTo(current) {
+                try await sut.offerSdp(sdpOffer: "app-offer", peerType: "publish")
+            }
+        }
+        await waitFor("the application request written") { mockWS.sentStrings().contains(where: { $0.contains("app-offer") }) }
+        await sut.abandon()
+        _ = await appTask.value
+    }
+
+    /// A server notification is delivered with the number of the connection it arrived on, so a
+    /// handler can bind its answer to that connection (R-100, R-117 f).
+    func test_R100_R117f_notificationIsDeliveredWithTheConnectionItArrivedOn() async throws {
+        let mockWS = MockWebSocket()
+        let sut = SignalingClient { _ in (mockWS, nil) }
+        let seen = LockedBox<Int?>(nil)
+        let delivered = LockedBox(false)
+        await sut.onEvent("sdpOffer") { _ in
+            seen.value = SignalingRequestOrigin.deliveringConnection
+            delivered.value = true
+        }
+        let connectTask = Task { try await sut.connect(authParams: self.validAuthParams, options: nil) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        connectTask.cancel()
+        let current = await sut.currentConnectionNumber()
+
+        mockWS.enqueue(.string(#"{"jsonrpc":"2.0","method":"sdpOffer","params":{"peerType":"subscribe","sdpOffer":"v=0","sdpRevision":2}}"#))
+        await waitFor("the notification delivered") { delivered.value }
+
+        XCTAssertEqual(seen.value, current, "delivered with the connection it arrived on")
+        await sut.abandon()
     }
 }

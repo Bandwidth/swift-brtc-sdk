@@ -21,9 +21,8 @@ public enum BandwidthRTCError: Error, LocalizedError, Equatable {
     /// gateway failed - the stream is no longer publishing locally even though the failure means
     /// this couldn't be confirmed.
     case unpublishRenegotiationFailed(String)
-    /// The gateway closed the WebSocket with a close code other than 1001 (Going Away), the only
-    /// code that means "reconnect this same session". Includes the raw close code when one was
-    /// received; nil means the socket dropped without a close frame at all (e.g. a network drop).
+    /// The gateway closed the WebSocket with a close code reserved for "do not retry" (4401 or
+    /// 4409), so the session ended instead of being recovered. Every other close is recovered.
     case nonRetryableClose(Int?)
 
     public var errorDescription: String? {
@@ -60,6 +59,51 @@ public enum BandwidthRTCError: Error, LocalizedError, Equatable {
             return "Stream was unpublished locally, but renegotiation with the gateway failed: \(detail)"
         case .nonRetryableClose(let code):
             return "WebSocket closed with a non-retryable close code\(code.map { " (\($0))" } ?? "")"
+        }
+    }
+}
+
+/// What an error delivered by `onDisconnected` means for the session. The same strings are used
+/// by the JavaScript and Android SDKs.
+///
+/// PROVISIONAL: this type and the `terminal` / `code` properties below follow the spelling the
+/// JavaScript SDK proposes; the names are awaiting confirmation and may change before release.
+public enum BandwidthRTCErrorCode: String, Sendable {
+    /// The connection was lost and the recovery window ended without a recovery. The session has
+    /// ended.
+    case connectionLost = "CONNECTION_LOST"
+    /// The gateway closed with a "do not retry" close code (4401 or 4409). The session has ended.
+    case connectionClosed = "CONNECTION_CLOSED"
+    /// The session came back but previously published streams could not be restored. The
+    /// session is still up.
+    case republishFailed = "REPUBLISH_FAILED"
+}
+
+extension BandwidthRTCError {
+    /// True when the error means the session has ended: no further callbacks follow and the
+    /// application must call `connect()` again to get a new session. False when the session is
+    /// still up. PROVISIONAL spelling; see `BandwidthRTCErrorCode`.
+    public var terminal: Bool {
+        switch self {
+        case .reconnectFailed, .nonRetryableClose:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// The meaning of an error delivered by `onDisconnected`; nil for errors that are only thrown
+    /// from method calls. PROVISIONAL spelling; see `BandwidthRTCErrorCode`.
+    public var code: BandwidthRTCErrorCode? {
+        switch self {
+        case .reconnectFailed:
+            return .connectionLost
+        case .nonRetryableClose:
+            return .connectionClosed
+        case .publishFailed:
+            return .republishFailed
+        default:
+            return nil
         }
     }
 }

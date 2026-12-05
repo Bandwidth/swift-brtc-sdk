@@ -13,7 +13,8 @@ final class UnpublishHardeningTests: XCTestCase {
         audioDevice: MockMixingAudioDevice = MockMixingAudioDevice()
     ) -> BandwidthRTCClient {
         let sut = BandwidthRTCClient(signaling: signaling, peerConnectionManager: pcManager, audioDevice: audioDevice)
-        sut.reconnectBaseDelay = 10 // keep the reconnect loop asleep during disconnect tests
+        // Recovery timers run on a clock only the test moves
+        sut.recoveryClock = ManualRecoveryClock()
         return sut
     }
 
@@ -87,11 +88,12 @@ final class UnpublishHardeningTests: XCTestCase {
         let stream = try await sut.publish()
 
         let offersBeforeClose = sig.offerSdpCallCount
-        let closeData = try JSONEncoder().encode(WebSocketCloseInfo(closeCode: 1001))
-        sig.triggerEvent("close", data: closeData)
-        await wait { !sut.isConnected }
+        // The recovery stays in its first attempt until the test lets it go
+        sig.holdRecoverSession = true
+        sig.triggerEvent("close", data: closeData(closeCode: 1001))
+        await wait { sig.isRecoverSessionPending }
         XCTAssertFalse(sut.isConnected)
-        // Still mid-backoff: the manager is retained, not torn down.
+        // Recovering: the manager is retained, not torn down.
         XCTAssertNotNil(sut.peerConnectionManager)
 
         // Must not throw, and must not attempt to renegotiate over a session that isn't there.
@@ -99,6 +101,12 @@ final class UnpublishHardeningTests: XCTestCase {
 
         XCTAssertEqual(pcManager.removeLocalTracksStreamIdArg, stream.streamId)
         XCTAssertEqual(sig.offerSdpCallCount, offersBeforeClose)
+
+        // Leave: the gateway then answers the held attempt, so the leave is sent and the session ends
+        await sut.disconnect()
+        sig.releaseRecoverSession(with: .success(RecoveryHarness.recoveredResult()))
+        await wait { sut.lifecycle.currentState == .idle }
+        XCTAssertEqual(sut.lifecycle.currentState, .idle)
     }
 
     func testUnpublishBeforeConnectStillThrowsNotConnected() async {
