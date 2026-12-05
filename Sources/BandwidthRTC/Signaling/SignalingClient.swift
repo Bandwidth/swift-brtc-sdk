@@ -355,6 +355,10 @@ actor SignalingClient {
         }
         // A request is written only on the connection it names: after that connection is lost it
         // fails with notConnected and is never sent, on a recovery's connection or later
+        guard connection == connectionNumber else {
+            log.info("RPC \(method) refused: it belongs to connection \(connection), the current one is \(connectionNumber)")
+            throw BandwidthRTCError.notConnected
+        }
 
         let id = generateRequestId()
         let request = JsonRpcRequest(id: id, method: method, params: params)
