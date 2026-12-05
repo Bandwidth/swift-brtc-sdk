@@ -136,10 +136,12 @@ final class ConnectionLifecycle: @unchecked Sendable {
     /// The session that last ended for good (see `beginEnding`). A recovery callback of that
     /// session still waiting on the main queue is not delivered.
     private var endedForGoodSessionSerial: Int?
-    /// True while a session that cannot come back is being torn down (its streams are being
-    /// reported ended): a connect() that would wait for the recovery's outcome is rejected at
-    /// once, since nothing will release it.
-    private var ending = false
+    /// No connect() may wait for this session any more: it cannot come back and is being torn
+    /// down (its streams are being reported ended), so nothing would release a waiting call. Set
+    /// only by `beginEnding`, under the lock and for the current generation, while the state is
+    /// `idle` (after a reserved close) or `recovering` (the recovery could not bring the session
+    /// back); cleared only by the reset. Read only by `refusesWaitersHoldingLock`.
+    private var sessionEndingForGood = false
     /// The application's connect(): its setup reply, and the hand-over of a loss during it.
     private var connectSetup = ConnectSetup()
     /// The application's connect() calls made during a recovery, waiting for its outcome.
@@ -294,30 +296,61 @@ final class ConnectionLifecycle: @unchecked Sendable {
                 continuation.resume()
                 return
             }
-            if leaveRequested || ending {
-                lock.unlock()
-                continuation.resume(throwing: BandwidthRTCError.notConnected)
-                return
-            }
+            let admitted: Bool
             switch state {
-            case .recovering:
-                waiters.append(continuation)
-                lock.unlock()
-                return
-            case .republishing:
-                waiters.append(continuation)
-                lock.unlock()
-                return
+            case .recovering, .republishing:
+                admitted = admitWaiterHoldingLock(continuation, until: .recoveryOutcome)
             case .connected:
-                break
+                admitted = admitWaiterHoldingLock(continuation, until: .firstReady)
             case .idle, .connecting:
-                lock.unlock()
-                continuation.resume(throwing: BandwidthRTCError.notConnected)
-                return
+                admitted = false
             }
-            readyWaiter = continuation
             lock.unlock()
+            if !admitted {
+                continuation.resume(throwing: BandwidthRTCError.notConnected)
+            }
         }
+    }
+
+    /// What a waiting call waits for.
+    private enum Wait {
+        /// The outcome of the recovery under way (`waiters`).
+        case recoveryOutcome
+        /// The session's first `ready` (`readyWaiter`).
+        case firstReady
+    }
+
+    /// Whether a call may no longer start waiting on this session: the application has left, or
+    /// the session is ending for good. The caller holds `lock`.
+    private var refusesWaitersHoldingLock: Bool {
+        return leaveRequested || sessionEndingForGood
+    }
+
+    /// Every call that waits on the lifecycle starts waiting here, so no place that admits one
+    /// can miss the check: false, and nothing kept, when `refusesWaitersHoldingLock`; the caller
+    /// then fails the call with `notConnected` once it has released the lock. The caller holds
+    /// `lock`.
+    private func admitWaiterHoldingLock(_ continuation: CheckedContinuation<Void, Error>, until wait: Wait) -> Bool {
+        guard !refusesWaitersHoldingLock else {
+            return false
+        }
+        switch wait {
+        case .recoveryOutcome:
+            waiters.append(continuation)
+        case .firstReady:
+            readyWaiter = continuation
+        }
+        return true
+    }
+
+    /// Moves a connect() waiting for the first `ready` to the calls waiting for the outcome of the
+    /// recovery (or the end) that a loss has just started. Returns it when it may not wait any
+    /// more; the caller fails it with `notConnected`. The caller holds `lock`.
+    private func moveReadyWaiterToRecoveryOutcomeHoldingLock() -> CheckedContinuation<Void, Error>? {
+        guard let readyWaiter = takeReadyWaiterHoldingLock() else {
+            return nil
+        }
+        return admitWaiterHoldingLock(readyWaiter, until: .recoveryOutcome) ? nil : readyWaiter
     }
 
     /// The outcome of a recovery's republish, recorded just before that recovery completes.
@@ -541,7 +574,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
             lock.unlock()
             return
         }
-        ending = true
+        sessionEndingForGood = true
         endedForGoodSessionSerial = sessionSerial
         var pending = waiters
         waiters.removeAll()
@@ -619,9 +652,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
                 // the end begins (`beginEnding`).
                 state = .idle
                 generation &+= 1
-                if let readyWaiter = takeReadyWaiterHoldingLock() {
-                    waiters.append(readyWaiter)
-                }
+                moveReadyWaiterToRecoveryOutcomeHoldingLock()?.resume(throwing: BandwidthRTCError.notConnected)
                 return .endSession
             }
             state = .recovering
@@ -629,9 +660,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
             terminalCode = nil
             recoverySerial &+= 1
             // A connect() still waiting for the first ready settles with this recovery's outcome
-            if let readyWaiter = takeReadyWaiterHoldingLock() {
-                waiters.append(readyWaiter)
-            }
+            moveReadyWaiterToRecoveryOutcomeHoldingLock()?.resume(throwing: BandwidthRTCError.notConnected)
             return .startRecovery
         case .recovering:
             lossDuringStep = true
@@ -835,21 +864,18 @@ final class ConnectionLifecycle: @unchecked Sendable {
                     return
                 }
             }
-            if (leaveRequested || ending) && (state == .recovering) {
-                lock.unlock()
-                release?.resume()
-                continuation.resume(throwing: BandwidthRTCError.notConnected)
-                return
-            }
             guard recoveryUnderWayHoldingLock else {
                 lock.unlock()
                 release?.resume()
                 continuation.resume()
                 return
             }
-            waiters.append(continuation)
+            let admitted = admitWaiterHoldingLock(continuation, until: .recoveryOutcome)
             lock.unlock()
             release?.resume()
+            if !admitted {
+                continuation.resume(throwing: BandwidthRTCError.notConnected)
+            }
         }
     }
 
@@ -898,7 +924,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
         lossDuringStep = false
         terminalCode = nil
         leaveRequested = false
-        ending = false
+        sessionEndingForGood = false
         // A recovery still waiting for a connect() that will not hand over goes on, and finds the
         // new generation
         connectSetup.handOverWaiter?.resume()

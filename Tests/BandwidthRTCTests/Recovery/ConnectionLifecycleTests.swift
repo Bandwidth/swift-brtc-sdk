@@ -708,6 +708,76 @@ final class ConnectionLifecycleTests: XCTestCase {
         assertState(lifecycle, .idle)
     }
 
+    /// The session ending for good sits over the state the end began in: `idle` (a reserved close
+    /// of an established session), or `recovering`, attempting or rebuilding (the recovery could
+    /// not bring the session back). In each, a call that would start waiting is refused at once,
+    /// and isRecovering, decide and requestLeave answer exactly as without it.
+    func test_endingForGood_refusesNewWaitersAndOtherwiseAnswersAsTheStateItSitsOver() async {
+        let overIdle: () -> ConnectionLifecycle = {
+            let lifecycle = self.connectedLifecycle()
+            XCTAssertEqual(lifecycle.decide(Self.terminalLoss), .endSession)
+            return lifecycle
+        }
+        let overAttempt: () -> ConnectionLifecycle = {
+            let lifecycle = self.recoveringLifecycle()
+            _ = lifecycle.nextAttempt()
+            return lifecycle
+        }
+        let overRebuild: () -> ConnectionLifecycle = {
+            let lifecycle = self.recoveringLifecycle()
+            _ = lifecycle.nextAttempt()
+            lifecycle.beginRebuild()
+            return lifecycle
+        }
+        for (name, make) in [("idle", overIdle), ("attempting", overAttempt), ("rebuilding", overRebuild)] {
+            let ending = make()
+            let plain = make()
+            let session = ending.currentSession
+            ending.beginEnding(generation: ending.currentGeneration, error: .reconnectFailed("x"))
+            XCTAssertTrue(ending.hasEndedForGood(session: session), name)
+            XCTAssertFalse(plain.hasEndedForGood(session: session), name)
+
+            let firstReady = start {
+                try await ending.waitForFirstReady()
+            }
+            await assertThrew(firstReady, .notConnected)
+            let outcome = start {
+                try await ending.waitForRecoveryOutcome()
+            }
+            if ending.isRecoveryUnderWay {
+                await assertThrew(outcome, .notConnected)
+            } else {
+                // Nothing under way to wait for: it returns at once, as without the end
+                await assertReturned(outcome)
+            }
+
+            XCTAssertEqual(ending.isRecovering, plain.isRecovering, name)
+            XCTAssertEqual(ending.isRecoveryUnderWay, plain.isRecoveryUnderWay, name)
+            XCTAssertEqual(ending.claimLeaveDuringRebuild(), plain.claimLeaveDuringRebuild(), name)
+            for loss in Self.allLosses {
+                XCTAssertEqual(ending.decide(loss), plain.decide(loss), "\(name): \(loss)")
+            }
+            XCTAssertEqual(ending.requestLeave(), plain.requestLeave(), name)
+            XCTAssertEqual(ending.currentState, plain.currentState, name)
+        }
+    }
+
+    func test_endingForGood_isClearedByTheReset() async {
+        let lifecycle = recoveringLifecycle()
+        lifecycle.beginEnding(generation: lifecycle.currentGeneration, error: .reconnectFailed("x"))
+        lifecycle.ended()
+
+        lifecycle.beginConnect()
+        _ = lifecycle.setupReplyReceived()
+        XCTAssertTrue(lifecycle.connectSucceeded(markConnected: {}))
+        let firstReady = start {
+            try await lifecycle.waitForFirstReady()
+        }
+        await assertStillWaiting(firstReady)
+        lifecycle.releaseConnectAtReady()
+        await assertReturned(firstReady)
+    }
+
     // MARK: - connect() waiting for a recovery
 
     func test_waitForRecoveryOutcome_returnsAtOnceWithNoRecoveryUnderWay() async {
