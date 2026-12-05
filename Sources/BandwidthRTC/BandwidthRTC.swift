@@ -659,8 +659,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// from leaking them.
     private func preparePeerConnectionManager() throws -> any PeerConnectionManagerProtocol {
         if let existing = peerConnectionManager {
-            rememberSubscribeMids(from: existing)
-            try existing.resetPeerConnections()
+            try resetPeerConnections(of: existing)
             return existing
         }
 
@@ -1349,8 +1348,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         }
         // The new pair is built while the previous one stays open: its remote tracks stay in the
         // application's streams until the new tracks have been attached
-        rememberSubscribeMids(from: pcMgr)
-        try pcMgr.beginPeerReplacement()
+        try beginPeerReplacement(of: pcMgr)
         wirePeerCallbacks(pcMgr)
         callStreams.beginRecovery()
         try await answerInitialOffers(
@@ -1652,6 +1650,25 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         }
     }
 
+    /// Rebuilds the manager's peer connections in place. Every reset of the peers goes through
+    /// here or `beginPeerReplacement(of:)`, which remember the subscribe mids first: a held stream
+    /// is presented in `recoverSession` with the mid its track was negotiated on, and those peers
+    /// will not be there to ask.
+    private func resetPeerConnections(of pcm: any PeerConnectionManagerProtocol) throws {
+        rememberSubscribeMids(from: pcm)
+        try pcm.resetPeerConnections()
+    }
+
+    /// Starts replacing the manager's peer pair (the previous pair stays open until it is
+    /// retired). Remembers the subscribe mids first; see `resetPeerConnections(of:)`.
+    private func beginPeerReplacement(of pcm: any PeerConnectionManagerProtocol) throws {
+        rememberSubscribeMids(from: pcm)
+        try pcm.beginPeerReplacement()
+    }
+
+    /// Adds the manager's current subscribe mids to `knownMids`. Called before every reset of the
+    /// peers (through the two functions above), at a loss while the old peers still exist, and
+    /// before each attempt presents the held streams.
     private func rememberSubscribeMids(from pcm: any PeerConnectionManagerProtocol) {
         let mids = pcm.subscribeMids()
         knownMidsLock.lock()
