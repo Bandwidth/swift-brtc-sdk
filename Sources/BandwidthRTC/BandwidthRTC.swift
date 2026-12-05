@@ -1303,14 +1303,8 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         }
         let lifecycle = self.lifecycle
         await gatewayOffers.waitUntilNoneInProgress(unless: { lifecycle.isLeaveRequested })
-        // The manager reports the streams an offer adds or removes with DispatchQueue.main.async
-        // while the offer is applied; by the time this hop runs they have been recorded, so the
-        // completion sees every call the offers of this recovery added or removed
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            DispatchQueue.main.async {
-                continuation.resume()
-            }
-        }
+        // The completion sees every call the offers of this recovery added or removed
+        await awaitQueuedStreamEvents()
         if lifecycle.consumeLossDuringStep() {
             await sig.abandon()
             return .failed
@@ -1368,13 +1362,8 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             sig: sig,
             connection: connection
         )
-        // The manager delivers each new remote stream with DispatchQueue.main.async while the
-        // offer is applied; by the time this hop runs they have been attached to their streams
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            DispatchQueue.main.async {
-                continuation.resume()
-            }
-        }
+        // Every new remote stream the offers delivered has been attached to its stream
+        await awaitQueuedStreamEvents()
         try await pcMgr.waitForPublishIceConnected()
         try await pcMgr.waitForSubscribeIceConnected()
         // The previous pair is closed by the caller, and only once the attempt counts as
@@ -1651,6 +1640,18 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         await signaling?.abandon()
         task.cancel()
         await task.value
+    }
+
+    /// Returns once the stream added and removed events the peer connection manager queued so far
+    /// have run. The manager delivers them with DispatchQueue.main.async while an offer is applied
+    /// (see the note in PeerConnectionManager), so a hop to the main queue runs after every event
+    /// queued before it.
+    private func awaitQueuedStreamEvents() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async {
+                continuation.resume()
+            }
+        }
     }
 
     private func rememberSubscribeMids(from pcm: any PeerConnectionManagerProtocol) {

@@ -941,6 +941,10 @@ extension PeerConnectionManager: RTCPeerConnectionDelegate {
         log.debug("Signaling state: \(stateChanged.rawValue)")
     }
 
+    // Stream added and removed are delivered to the client with DispatchQueue.main.async. The
+    // client's recovery depends on that queue: it waits for the events queued while an offer is
+    // applied by hopping to the main queue (BandwidthRTCClient.awaitQueuedStreamEvents()). Deliver
+    // them on another queue and that wait must change with it.
     func peerConnection(_ peerConnection: RTCPeerConnection, didAdd stream: RTCMediaStream) {
         let pcType = peerConnection === publishingPC ? "publish" : peerConnection === subscribingPC ? "subscribe" : "unknown"
         log.info("Stream added on \(pcType) PC: \(stream.streamId) (audio=\(stream.audioTracks.count), video=\(stream.videoTracks.count))")
