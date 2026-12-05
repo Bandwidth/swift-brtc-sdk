@@ -144,7 +144,7 @@ had been sent and the answer had not come yet; either way its media is released.
 | `onReconnecting` | The main queue |
 | `onReconnected` | The main queue |
 | `onReady` | A background thread. When the session's first `ready` comes during a reconnection, `onReady` may come before or after `onReconnected` |
-| `onDisconnected` | `.reconnectFailed` and `.nonRetryableClose`: a background task, never the main queue. `.publishFailed`: a background queue, after the reconnection's other callbacks |
+| `onDisconnected` | `.reconnectFailed` and `.nonRetryableClose`: a background task, never the main queue. `.publishFailed`: a background queue, after the reconnection's other callbacks. `.connectionFailed`: a background queue, as `connect()` throws |
 | `onRemoteDisconnected` | Never called (deprecated) |
 | `onLocalAudioLevel`, `onRemoteAudioLevel` | The main queue |
 | `onDtmfSent` | The thread that called `sendDtmf`, before it returns |
@@ -196,6 +196,20 @@ session cannot be recovered.
   false.
 - **`.publishFailed`** - the session came back but the published streams could not be restored.
   `isConnected` is still true; call `publish()` again yourself.
+- **`.connectionFailed(cause)`** - `connect()` could not set the session up: the upgrade was
+  refused, the setup was answered with an error, the connection closed before the setup was
+  answered, or the setup failed after it. `connect()` also throws its own error, which can be a
+  different case (for example `.invalidToken`). Not reported for a `connect()` called while
+  connected, nor for one you abandon with `disconnect()`.
+
+Each of these carries a `code` and `terminal`:
+
+| Error | `code` | `terminal` |
+|---|---|---|
+| `.connectionFailed` | `CONNECT_FAILED` | true |
+| `.reconnectFailed` | `CONNECTION_LOST` | true |
+| `.nonRetryableClose` | `CONNECTION_CLOSED` | true |
+| `.publishFailed` | `REPUBLISH_FAILED` | false |
 
 ---
 

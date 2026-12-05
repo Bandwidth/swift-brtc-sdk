@@ -63,11 +63,8 @@ public enum BandwidthRTCError: Error, LocalizedError, Equatable {
     }
 }
 
-/// What an error delivered by `onDisconnected` means for the session. The same strings are used
-/// by the JavaScript and Android SDKs.
-///
-/// PROVISIONAL: this type and the `terminal` / `code` properties below follow the spelling the
-/// JavaScript SDK proposes; the names are awaiting confirmation and may change before release.
+/// What an error delivered by `onDisconnected` means. The same strings are used by the
+/// JavaScript and Android SDKs.
 public enum BandwidthRTCErrorCode: String, Sendable {
     /// The connection was lost and the recovery window ended without a recovery. The session has
     /// ended.
@@ -82,22 +79,26 @@ public enum BandwidthRTCErrorCode: String, Sendable {
 }
 
 extension BandwidthRTCError {
-    /// True when the error means the session has ended: no further callbacks follow and the
-    /// application must call `connect()` again to get a new session. False when the session is
-    /// still up. PROVISIONAL spelling; see `BandwidthRTCErrorCode`.
+    /// True when the error means the session has ended (or, for `.connectionFailed`, was never
+    /// set up): no further callbacks follow and the application must call `connect()` again to
+    /// get a new session. False when the session is still up.
     public var terminal: Bool {
         switch self {
-        case .reconnectFailed, .nonRetryableClose:
+        case .reconnectFailed, .nonRetryableClose, .connectionFailed:
             return true
         default:
             return false
         }
     }
 
-    /// The meaning of an error delivered by `onDisconnected`; nil for errors that are only thrown
-    /// from method calls. PROVISIONAL spelling; see `BandwidthRTCErrorCode`.
+    /// The meaning of an error delivered by `onDisconnected`, where it is meant to be read: some
+    /// errors a method throws read a code too (a `.publishFailed` from `publish()` reads
+    /// `republishFailed`, a `.connectionFailed` from `connect()` reads `connectFailed`), and there
+    /// it says nothing more than the error itself.
     public var code: BandwidthRTCErrorCode? {
         switch self {
+        case .connectionFailed:
+            return .connectFailed
         case .reconnectFailed:
             return .connectionLost
         case .nonRetryableClose:

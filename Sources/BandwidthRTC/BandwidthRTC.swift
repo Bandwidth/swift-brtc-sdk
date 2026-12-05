@@ -109,6 +109,12 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     ///   (4401, 4409). The session has ended; every call stream got `onStreamUnavailable` first.
     /// - `.publishFailed`: the session came back but previously published streams could not be
     ///   restored. `isConnected` is still true; call `publish()` again.
+    /// - `.connectionFailed(cause)`: `connect()` could not set the session up (the upgrade was
+    ///   refused, the setup was answered with an error, the connection closed before the setup was
+    ///   answered, or the setup failed after it). `connect()` throws its own error as well, which
+    ///   can be a different case. Not for a `connect()` called while connected, nor for one the
+    ///   application abandons with `disconnect()`.
+    /// Each error's `code` and `terminal` say what it means.
     public var onDisconnected: (@Sendable (BandwidthRTCError) -> Void)?
 
     /// Called with Float32 audio samples for visualization after each mic capture or file chunk.
@@ -350,11 +356,13 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         self.authParams = authParams
         lastCloseStatus.set(nil)
 
+        let session = lifecycle.currentSession
         let outcome: SetupOutcome
         do {
             outcome = try await establishSession()
         } catch {
             lifecycle.connectFailed()
+            reportConnectFailed(error, session: session)
             throw error
         }
         if outcome == .left {
@@ -382,6 +390,28 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             self?.handleNetworkEvent(event)
         }
         try await lifecycle.waitForFirstReady()
+    }
+
+    /// A connect() that could not set the session up is also reported to `onDisconnected`, once,
+    /// as `.connectionFailed` (`CONNECT_FAILED`, terminal): its own error when it is that case,
+    /// otherwise one that says what failed. Not when the application has called disconnect() in
+    /// that session. Off the main queue, like every `onDisconnected`.
+    private func reportConnectFailed(_ error: Error, session: Int) {
+        guard !lifecycle.hasLeft(session: session) else {
+            return
+        }
+        let reported: BandwidthRTCError
+        if let failure = error as? BandwidthRTCError, case .connectionFailed = failure {
+            reported = failure
+        } else {
+            reported = .connectionFailed(error.localizedDescription)
+        }
+        DispatchQueue.global().async { [weak self] in
+            guard let self, !self.lifecycle.hasLeft(session: session) else {
+                return
+            }
+            self.onDisconnected?(reported)
+        }
     }
 
     /// How the application's connect() ended its setup, when it did not fail.
