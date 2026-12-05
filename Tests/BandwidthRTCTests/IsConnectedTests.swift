@@ -30,6 +30,68 @@ final class IsConnectedTests: XCTestCase {
         XCTAssertFalse(sut.isConnected)
     }
 
+    /// A connect() made while disconnect() is still tearing the session down (held in its final
+    /// call-stats read) is refused with `alreadyConnected`, as it always was.
+    func testConnectWhileDisconnectIsStillTearingDownIsRefusedWithAlreadyConnected() async throws {
+        let h = RecoveryHarness()
+        try await h.connect()
+        h.sut.callStatsReadTimeout = 5
+        h.pcm.getCallStatsCompletes = false
+        let readsBefore = h.pcm.getCallStatsCallCount
+        let sut = h.sut
+        let returned = LockedBox(false)
+        Task {
+            await sut.disconnect()
+            returned.value = true
+        }
+        await waitFor("disconnect() reading the final call stats") { h.pcm.getCallStatsCallCount > readsBefore }
+        XCTAssertFalse(returned.value)
+
+        do {
+            try await sut.connect(authParams: h.authParams)
+            XCTFail("connect() went through while disconnect() was tearing the session down")
+        } catch {
+            XCTAssertEqual(error as? BandwidthRTCError, .alreadyConnected)
+        }
+        await waitFor("disconnect() returned", timeout: 20) { returned.value }
+    }
+
+    /// Once disconnect() has returned, connect() starts a new session.
+    func testConnectAfterDisconnectHasReturnedStartsANewSession() async throws {
+        let h = RecoveryHarness()
+        try await h.connect()
+        await h.sut.disconnect()
+        XCTAssertFalse(h.sut.isConnected)
+
+        // A new session on the same instance (the teardown dropped the injected mocks)
+        h.sut.signaling = h.sig
+        h.sut.peerConnectionManager = h.pcm
+        try await h.connect()
+        XCTAssertTrue(h.sut.isConnected)
+    }
+
+    /// disconnect() during a recovery returns at once and leaves the leave owed to the attempts
+    /// that go on; a connect() then starts a new session, as before (see also
+    /// RecoveryLeaveAfterDisconnectTests, connect() while the leave is owed).
+    func testConnectAfterDisconnectDuringARecoveryStartsANewSession() async throws {
+        let h = RecoveryHarness()
+        try await h.connect()
+        h.sig.holdRecoverSession = true
+        h.loseConnection()
+        await waitFor("attempt 1 waiting for its recoverSession reply") { h.sig.isRecoverSessionPending }
+
+        await h.sut.disconnect()
+        XCTAssertFalse(h.sut.isConnected)
+        h.sig.holdRecoverSession = false
+        h.sut.webSocketFactory = { _ in
+            return (MockWebSocket(), nil)
+        }
+        try await h.connect()
+
+        XCTAssertTrue(h.sut.isConnected)
+        XCTAssertFalse(h.sig.isRecoverSessionPending, "the waiting attempt was abandoned")
+    }
+
     /// While a lost connection is recovered `isConnected` is false, also once the peers are
     /// rebuilt and the published streams are being offered again; it is true again when the
     /// recovery has completed.
