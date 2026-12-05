@@ -161,7 +161,7 @@ final class RecoveryConnectWindowTests: XCTestCase {
         await waitFor("connect() settled", file: file, line: line) { outcome.value != nil }
         await waitFor("the terminal error", file: file, line: line) { h.events.errors.count == 1 }
 
-        assertConnectThrew(outcome, file: file, line: line)
+        assertConnectThrew(outcome, expected: .nonRetryableClose(closeCode), file: file, line: line)
         XCTAssertEqual(h.events.errors, [.nonRetryableClose(closeCode)], "the terminal error, once", file: file, line: line)
         XCTAssertEqual(h.events.errors.first?.terminal, true, file: file, line: line)
         XCTAssertEqual(h.connectAttempts, [nil], "no recovery connect", file: file, line: line)
@@ -203,7 +203,7 @@ final class RecoveryConnectWindowTests: XCTestCase {
         await waitFor("the terminal error") { h.events.errors.count == 1 }
 
         XCTAssertTrue(closed.value, "the close came with the last answer")
-        assertConnectThrew(outcome)
+        assertConnectThrew(outcome, expected: .nonRetryableClose(4401))
         XCTAssertEqual(h.events.errors, [.nonRetryableClose(4401)])
         XCTAssertEqual(h.connectAttempts, [nil], "no recovery connect")
         XCTAssertEqual(h.reconnectingCount, 0)
@@ -211,13 +211,18 @@ final class RecoveryConnectWindowTests: XCTestCase {
         XCTAssertFalse(h.sut.isConnected)
     }
 
-    /// connect() settled by throwing (any error: the terminal one goes to the error callback).
-    private func assertConnectThrew(_ outcome: LockedBox<Result<Void, Error>?>, file: StaticString = #filePath, line: UInt = #line) {
+    /// connect() settled by throwing `expected`, the terminal error onDisconnected gets.
+    private func assertConnectThrew(
+        _ outcome: LockedBox<Result<Void, Error>?>,
+        expected: BandwidthRTCError,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
         switch outcome.value {
         case .success?:
             XCTFail("connect() returned for a session that ended", file: file, line: line)
-        case .failure?:
-            break
+        case .failure(let error)?:
+            XCTAssertEqual(error as? BandwidthRTCError, expected, "connect() throws the terminal error onDisconnected got, not \(error)", file: file, line: line)
         case nil:
             XCTFail("connect() never settled", file: file, line: line)
         }
