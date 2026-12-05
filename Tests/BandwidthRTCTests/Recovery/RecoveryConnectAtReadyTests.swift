@@ -56,7 +56,8 @@ final class RecoveryConnectAtReadyTests: XCTestCase {
         h.loseConnection()
         await waitFor("recoverSession sent") { h.sig.isRecoverSessionPending }
         XCTAssertNil(outcome.value, "connect() waits for the recovery")
-        XCTAssertEqual(h.reconnectingCount, 1)
+        // onReconnecting is delivered on the main queue, not by the time recoverSession is sent
+        await waitFor("onReconnecting") { h.reconnectingCount == 1 }
 
         h.sig.releaseRecoverSession(with: .success(RecoveryHarness.recoveredResult()))
         await waitFor("connect() returned") { outcome.value != nil }
@@ -90,8 +91,8 @@ final class RecoveryConnectAtReadyTests: XCTestCase {
         XCTAssertFalse(h.sut.isConnected)
     }
 
-    /// (d) A loss before the setup reply is unchanged: `connect()` throws, with no recovery and no
-    /// callback.
+    /// (d) A loss before the setup reply: `connect()` throws, with no recovery; the failed
+    /// connect() is reported once (R-139 (g)).
     func test_R136d_lossBeforeTheSetupReplyFailsConnectAsBefore() async throws {
         let h = RecoveryHarness()
         h.recordReconnectCallbacks()
@@ -106,7 +107,9 @@ final class RecoveryConnectAtReadyTests: XCTestCase {
         }
         XCTAssertEqual(h.connectAttempts, [nil], "no recovery connect")
         XCTAssertEqual(h.reconnectingCount, 0)
-        XCTAssertEqual(h.events.errors, [])
+        await waitFor("the failed connect() reported") { !h.events.errors.isEmpty }
+        XCTAssertEqual(h.events.errors.count, 1)
+        XCTAssertEqual(h.events.errors.first?.code, .connectFailed)
     }
 
     /// (e) An action made once the setup has finished, while `connect()` still waits for `ready`,

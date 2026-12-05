@@ -327,6 +327,15 @@ final class RecoveryReconnectCallbacksTests: XCTestCase {
     }
 
     // MARK: - R-123: neither callback after disconnect()
+    //
+    // These tests pin the behaviour, not one mechanism: besides the check that the application has
+    // left before each callback runs, the recovery delivers the leave instead of completing once
+    // disconnect() is called, onReconnecting fires once per recovery, and a new session's connect()
+    // reports neither. Without the check alone, the tests that fail are
+    // RecoveryCallbackQueueTests.test_R123_disconnectAfterTheCompletionPointSuppressesTheCallbacksStillOnTheMainQueue
+    // and test_R123d_R78_disconnectFromInsideTheBatchFiresNoReconnected. The two R123d tests of
+    // a disconnect() during the rebuild and during the republish are held by more than the
+    // mechanisms named here; what else holds them has not been identified.
 
     /// (a) disconnect() while connected: neither callback.
     func test_R123a_disconnectWhileConnectedFiresNeither() async throws {
@@ -438,7 +447,8 @@ final class RecoveryReconnectCallbacksTests: XCTestCase {
 
         h.loseConnection()
         await waitFor("rebuild waiting for the new peers") { h.pcm.isSubscribeIcePending }
-        XCTAssertEqual(h.reconnectingCount, 1)
+        // onReconnecting is delivered on the main queue, not by the time the rebuild waits
+        await waitFor("onReconnecting") { h.reconnectingCount == 1 }
         await h.sut.disconnect()
         let afterDisconnect = h.events.timeline.count
         h.pcm.releaseSubscribeIce()

@@ -144,7 +144,7 @@ final class RecoveryNothingQueuedTests: XCTestCase {
 
         h.loseConnection()
         await waitFor("the republish in flight") { reached.value }
-        XCTAssertEqual(h.state, .connected, "the peers are rebuilt")
+        XCTAssertEqual(h.state, .republishing, "the peers are rebuilt and the streams are being offered again")
         XCTAssertFalse(h.sut.isConnected, "the recovery has not completed")
 
         await h.assertEveryActionFailsAtOnce(log: log)
