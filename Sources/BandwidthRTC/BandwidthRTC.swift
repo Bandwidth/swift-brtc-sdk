@@ -162,9 +162,6 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     public var isConnected: Bool {
         return lifecycle.isConnected
     }
-    /// True while an outbound or inbound call is active.
-    /// Guards against processing stale SDP offers after hangup.
-    private(set) var hasActiveCall = false
     /// Set when disconnect() during a recovery released the audio device while the peer
     /// connection manager built on it stays for the background attempts. A connect() before those
     /// attempts finish then builds a new manager (and device) instead of reusing that one.
@@ -242,8 +239,9 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// stream starts the trace, last stream ends it" has to be decided atomically.
     private let inCallLock = NSLock()
 
-    /// Ids of the subscribe call streams currently available. The in-call trace runs exactly
-    /// while this is non-empty.
+    /// Ids of the subscribe call streams currently available. The in-call trace runs exactly while
+    /// this is non-empty. Emptied when the session's peer connections go. A stream delivered again
+    /// while held is refused by `callStreams` (`CallStreamRegistry`), not here.
     private var activeCallStreamIds: Set<String> = []
     private var inCallStatsTraceTask: Task<Void, Never>?
 
@@ -518,7 +516,6 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         )
 
         // The client reads connected once connect() has finished (`establishSession`)
-        hasActiveCall = true
         Logger.shared.info("Connected to BRTC (endpoint=\(mediaResult.endpointId ?? "unknown"))")
         startCallStatsTrace()
         // onReady is called for the gateway's `ready` notification, not here
@@ -668,7 +665,6 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         // Before the peer connections close: the final read has to see them alive
         await endCallStatsTrace(reason: "session cleanup")
         await endInCallStatsTrace(reason: "session cleanup")
-        hasActiveCall = false
         heartbeatWatchdog.disarm()
         networkMonitor.stop()
         endAllCallStreams(reportUnavailable: false)
@@ -1338,7 +1334,6 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         }
         // The SDK's own republish below does not depend on isConnected: until the completion
         // point every application action fails at once, the republish included
-        hasActiveCall = true
         startCallStatsTrace()
 
         var republishError: Error?
@@ -2114,7 +2109,6 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     public func requestOutboundConnection(id: String, type: EndpointType) async throws -> OutboundConnectionResult {
         // During a recovery: not connected, so this fails at once and is never sent
         let (sig, connection) = try await signalingForApplicationAction()
-        hasActiveCall = true
         return try await sig.requestOutboundConnection(id: id, type: type, on: connection)
     }
 
@@ -2126,8 +2120,9 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         let (sig, connection) = try await signalingForApplicationAction()
         Logger.shared.info("hangupConnection called (endpoint=\(endpoint), type=\(type))")
         let result = try await sig.hangupConnection(endpoint: endpoint, type: type, on: connection)
-        Logger.shared.info("hangupConnection succeeded (result=\(result.result ?? "nil")) — clearing active call")
-        hasActiveCall = false
+        // Nothing is remembered: a stream the gateway offers afterwards is another call and is
+        // shown like any other
+        Logger.shared.info("hangupConnection succeeded (result=\(result.result ?? "nil"))")
         return result
     }
 
@@ -2258,11 +2253,6 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// gateways, is the existing subscribe renegotiation.
     private func handleSdpOffer(_ data: Data, session: Int, connection: Int) async {
         Logger.shared.debug(">>> SDP offer received (\(data.count) bytes)")
-
-        guard hasActiveCall else {
-            Logger.shared.info("Ignoring SDP offer — no active call (post-hangup)")
-            return
-        }
 
         guard let pcManager = peerConnectionManager, let sig = signaling else {
             Logger.shared.error("SDP offer received but pcManager or signaling is nil")

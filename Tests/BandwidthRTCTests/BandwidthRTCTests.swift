@@ -359,47 +359,39 @@ final class BandwidthRTCTests: XCTestCase {
         XCTAssertEqual(result.result, "bye")
     }
 
-    func testConnectSetsActiveCall() async throws {
-        let sut = makeSUT()
-        try await sut.connect(authParams: validAuthParams)
-        XCTAssertTrue(sut.hasActiveCall)
-    }
-
-    func testHangupClearsActiveCall() async throws {
-        let sig = MockSignalingClient()
-        sig.hangupResult = HangupResult(result: "bye")
-        let sut = makeSUT(signaling: sig)
-        try await sut.connect(authParams: validAuthParams)
-
-        XCTAssertTrue(sut.hasActiveCall)
-        _ = try await sut.hangupConnection(endpoint: "+15551234567", type: .phoneNumber)
-        XCTAssertFalse(sut.hasActiveCall)
-    }
-
-    func testSdpOfferIgnoredAfterHangup() async throws {
+    /// An offer after the app hung up is applied and answered (the gateway defers every later
+    /// offer until it is answered); a stream it still carries that the app holds (its
+    /// onStreamUnavailable not delivered yet) is not presented again.
+    func test_R110b_sdpOfferAfterHangupIsAnsweredAndAHeldStreamIsNotPresentedAgain() async throws {
         let sig = MockSignalingClient()
         sig.hangupResult = HangupResult(result: "bye")
         let pcManager = MockPeerConnectionManager()
         let sut = makeSUT(signaling: sig, pcManager: pcManager)
+        let presented = LockedCounter()
+        sut.onStreamAvailable = { stream in
+            if stream.streamId == "call-1" {
+                presented.increment()
+            }
+        }
         try await sut.connect(authParams: validAuthParams)
+        let call1 = RTCPeerConnectionFactory().mediaStream(withStreamId: "call-1")
+        pcManager.onStreamAvailable?(call1, [.audio], nil)
+        XCTAssertEqual(presented.value, 1)
         _ = try await sut.hangupConnection(endpoint: "+15551234567", type: .phoneNumber)
 
-        // Simulate server sending a late SDP offer (e.g. voicemail answering)
+        // A late offer that still carries the call the app holds
+        pcManager.onHandleSubscribeSdpOffer = { [weak pcManager] in
+            pcManager?.onStreamAvailable?(call1, [.audio], nil)
+        }
         let sdpOfferJson = """
         {"sdpOffer":"v=0...","peerType":"subscribe","sdpRevision":1}
         """.data(using: .utf8)!
         sig.triggerEvent("sdpOffer", data: sdpOfferJson)
-        try await Task.sleep(nanoseconds: 50_000_000)
+        try await Task.sleep(nanoseconds: 200_000_000)
 
-        XCTAssertEqual(pcManager.handleSubscribeSdpOfferCallCount, 0,
-                       "SDP offer should be ignored after hangup")
-    }
-
-    func testDisconnectClearsActiveCall() async throws {
-        let sut = makeSUT()
-        try await sut.connect(authParams: validAuthParams)
-        await sut.disconnect()
-        XCTAssertFalse(sut.hasActiveCall)
+        XCTAssertEqual(pcManager.handleSubscribeSdpOfferCallCount, 1, "the offer is applied")
+        XCTAssertEqual(sig.answerSdpCalls.count, 1, "the offer is answered")
+        XCTAssertEqual(presented.value, 1, "the held stream is not presented again")
     }
 
 
@@ -422,9 +414,9 @@ final class BandwidthRTCTests: XCTestCase {
         XCTAssertTrue(streamCallbackFired)
     }
 
-    /// A close marks the client not connected while it recovers; the call it was in is not
-    /// cleared, since the recovery brings the same session back.
-    func testCloseEventSetsNotConnectedWhileRecoveringAndKeepsTheActiveCall() async throws {
+    /// A close marks the client not connected while it recovers, and connected again once the
+    /// recovery brings the same session back.
+    func testCloseEventSetsNotConnectedWhileRecovering() async throws {
         let sig = MockSignalingClient()
         let sut = makeSUT(signaling: sig)
         sut.recoveryClock = ManualRecoveryClock()
@@ -434,14 +426,12 @@ final class BandwidthRTCTests: XCTestCase {
         sig.triggerEvent("close")
 
         XCTAssertFalse(sut.isConnected)
-        XCTAssertTrue(sut.hasActiveCall)
         await waitFor("recoverSession sent") { sig.isRecoverSessionPending }
 
         sig.releaseRecoverSession(with: .success(sig.recoveredResult()))
         // The client reads connected from the recovery's completion, just after the state is back
         await waitFor("session back") { sut.lifecycle.currentState == .connected && sut.isConnected }
         XCTAssertTrue(sut.isConnected)
-        XCTAssertTrue(sut.hasActiveCall)
     }
 
     // MARK: - CallKit Integration
@@ -493,5 +483,25 @@ func XCTAssertThrowsErrorAsync<T>(
         XCTFail("Expected error to be thrown", file: file, line: line)
     } catch {
         errorHandler(error)
+    }
+}
+
+/// A counter the SDK's callbacks increment and the test reads.
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    func increment() {
+        lock.lock()
+        count += 1
+        lock.unlock()
+    }
+
+    var value: Int {
+        lock.lock()
+        defer {
+            lock.unlock()
+        }
+        return count
     }
 }

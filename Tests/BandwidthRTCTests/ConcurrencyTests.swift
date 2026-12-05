@@ -261,7 +261,6 @@ final class ConcurrencyTests: XCTestCase {
 
         XCTAssertFalse(remoteDisconnectedCalled)
         XCTAssertTrue(sut.isConnected)
-        XCTAssertTrue(sut.hasActiveCall)
         XCTAssertEqual(sut.lifecycle.currentState, .connected)
         XCTAssertEqual(sig.connectCalledCount, 1)
     }
