@@ -129,8 +129,9 @@ final class RecoveryConnectWindowTests: XCTestCase {
         case .success?:
             XCTFail("connect() returned for a session that ended")
         case .failure(let error)?:
-            // The error a connect() waiting for a recovery gets when that recovery fails (R-71)
-            XCTAssertEqual(error as? BandwidthRTCError, .notConnected)
+            // The terminal error, the one onDisconnected gets (R-71)
+            XCTAssertEqual((error as? BandwidthRTCError)?.terminal, true, "the terminal error, not \(error)")
+            XCTAssertEqual(error as? BandwidthRTCError, h.events.errors.first)
         case nil:
             XCTFail("connect() never settled")
         }

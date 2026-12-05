@@ -107,8 +107,8 @@ final class RecoveryWrittenPublishTests: XCTestCase {
         XCTAssertEqual(h.events.errors, [])
     }
 
-    /// (d) If the recovery ends for good, publish() fails and the media the SDK captured for it is
-    /// released.
+    /// (d) If the recovery ends for good, publish() fails with the terminal error (the one
+    /// onDisconnected gets) and the media the SDK captured for it is released.
     func test_R135d_ifTheRecoveryEndsForGoodPublishFailsAndItsMediaIsReleased() async throws {
         let (h, outcome) = try await publishWrittenAtTheLoss()
         h.gatewayCannotRecover()
@@ -122,7 +122,8 @@ final class RecoveryWrittenPublishTests: XCTestCase {
             XCTFail("publish() returned for a session that ended")
             return
         }
-        XCTAssertEqual(error as? BandwidthRTCError, .notConnected)
+        XCTAssertEqual((error as? BandwidthRTCError)?.terminal, true, "the terminal error, not \(error)")
+        XCTAssertEqual(error as? BandwidthRTCError, h.events.errors.first)
         XCTAssertTrue(h.pcm.cleanupCalled || h.pcm.publishedStreamIds().isEmpty, "its media is released")
     }
 

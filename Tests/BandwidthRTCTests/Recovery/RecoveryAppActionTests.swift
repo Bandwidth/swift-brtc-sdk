@@ -361,7 +361,14 @@ final class RecoveryAppActionTests: XCTestCase {
 
         let ended = await h.advanceUntilTheSessionEnds(step: pause)
         XCTAssertTrue(ended)
-        await assertRejectedNotConnected(connect)
+        // Rejected with the terminal error, the one onDisconnected gets
+        do {
+            _ = try await connect.value
+            XCTFail("connect() returned for a session that ended")
+        } catch {
+            XCTAssertEqual((error as? BandwidthRTCError)?.terminal, true, "the terminal error, not \(error)")
+            XCTAssertEqual(error as? BandwidthRTCError, h.events.errors.first)
+        }
         // Only the recovery's own attempts: connect() added no connect and did not restart the
         // window or the attempt count
         XCTAssertEqual(h.recoveryConnects.map { $0.at }, RecoveryHarness.attemptTimes(window: window, pause: pause))

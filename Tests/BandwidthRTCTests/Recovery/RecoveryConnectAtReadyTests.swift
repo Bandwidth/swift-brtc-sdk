@@ -81,11 +81,12 @@ final class RecoveryConnectAtReadyTests: XCTestCase {
         XCTAssertTrue(ended, "the session ended")
         await waitFor("connect() settled") { outcome.value != nil }
 
-        guard case .failure? = outcome.value else {
+        guard case .failure(let error)? = outcome.value else {
             XCTFail("connect() returned for a session that ended")
             return
         }
         XCTAssertEqual(h.events.errors.first?.terminal, true)
+        XCTAssertEqual(error as? BandwidthRTCError, h.events.errors.first, "the terminal error")
         XCTAssertFalse(h.sut.isConnected)
     }
 
