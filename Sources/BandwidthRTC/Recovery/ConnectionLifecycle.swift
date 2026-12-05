@@ -168,7 +168,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
     private var baseline: RecoveryBaseline?
     /// `onReconnecting` has been delivered (or claimed) for the recovery under way and
     /// `onReconnected` has not: a loss before that recovery completes is part of it.
-    private var reconnectingTold = false
+    private var onReconnectingDelivered = false
     /// From the completion of a recovery until its `onReconnected` has returned.
     private var reconnectedInFlight = false
     /// A recovery started while `reconnectedInFlight`: its `onReconnecting` is delivered right
@@ -692,7 +692,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
         let pending = waiters
         waiters.removeAll()
         baseline = nil
-        reconnectingTold = false
+        onReconnectingDelivered = false
         reconnectedInFlight = true
         lock.unlock()
         for waiter in pending {
@@ -772,13 +772,13 @@ final class ConnectionLifecycle: @unchecked Sendable {
         defer { lock.unlock() }
         if reconnectedInFlight {
             reconnectingOwed = true
-            reconnectingTold = true
+            onReconnectingDelivered = true
             return false
         }
-        if reconnectingTold {
+        if onReconnectingDelivered {
             return false
         }
-        reconnectingTold = true
+        onReconnectingDelivered = true
         return true
     }
 
@@ -798,7 +798,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
     var holdsNewCallAnnouncements: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return state == .recovering || reconnectingTold || reconnectedInFlight
+        return state == .recovering || onReconnectingDelivered || reconnectedInFlight
     }
 
     /// Whether the session is established: connected, or republishing after a recovery. False
@@ -906,7 +906,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
         rebuildingRecoveredSession = false
         leaveSentDuringRebuild = false
         baseline = nil
-        reconnectingTold = false
+        onReconnectingDelivered = false
         reconnectedInFlight = false
         reconnectingOwed = false
         var pending = waiters
