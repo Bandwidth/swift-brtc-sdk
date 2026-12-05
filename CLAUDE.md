@@ -15,13 +15,15 @@ Sources/BandwidthRTC/
 ├── Types/                           # All public data types and enums
 ├── Signaling/                       # WebSocket actor + JSON-RPC 2.0 message types
 │   └── RPC/
-├── WebRTC/                          # Dual peer connection management
+├── WebRTC/                          # Dual peer connection management, CallStreamRegistry
+├── Recovery/                        # Session recovery: lifecycle state, clock, network monitor
 ├── Media/                           # MixingAudioDevice (custom RTCAudioDevice)
 └── Utilities/                       # Logger
 
 Plugins/GenerateSDKVersion/          # Build plugin — reads VERSION file, generates SDKVersion+Generated.swift
 Tests/BandwidthRTCTests/
 ├── *Tests.swift                     # Unit tests
+├── Recovery/                        # Session recovery tests, one file per theme, and RecoveryTestSupport
 └── Mocks/                           # Protocol-backed mocks for all major dependencies
 
 .github/
@@ -53,6 +55,18 @@ VERSION                              # Single source of truth for the SDK versio
 - Maintains two `RTCPeerConnection`s: one **publish** (send-only) and one **subscribe** (receive-only)
 - Both connect on `connect()` with an empty initial SDP handshake; tracks are added only on `publish()`
 - Protocol-backed (`PeerConnectionManagerProtocol`) for test injection
+
+### Remote call streams: `WebRTC/CallStreamRegistry.swift`
+- The one owner of the call streams the application holds: one `RtcStream` per call, kept across a recovery
+- One entry point (`attach`) with a typed outcome: added, recovered (the same stream with a new track), or a duplicate that is not shown again
+
+### Session recovery: `Recovery/`
+- When the connection is lost (socket closed, missed heartbeat, failed peer connection, network change), the client reconnects and asks the gateway to recover the same session (`recoverSession`), within a recovery window, then rebuilds the peers and offers the published streams again
+- `ConnectionLifecycle.swift`: the session's state (`idle`, `connecting`, `connected`, `recovering`, `republishing`), behind one lock. Every lost connection goes through one decision (`decide(_:)`), so two losses that arrive together start one recovery. `isConnected` is a read of this state
+- `RecoveryClock` and the manual test clock: the recovery window, the pause between attempts and the heartbeat timeout are judged on wall time, and tests never wait for them
+- `NetworkPathMonitor.swift` (behind `NetworkPathMonitoring`), `GatewayOfferTracker.swift` (offers being applied), `RecoverySupport.swift` (small helper types)
+- The recovery procedure itself (`connectionLost` and what follows) is in `BandwidthRTC.swift`, under "Connection Lifecycle"
+- Every signaling request names the connection it belongs to (`on:`); the signaling client refuses it on any other connection, so nothing is queued across a recovery
 
 ### Audio: `MixingAudioDevice.swift`
 - Implements `RTCAudioDevice` — owns `AVAudioSession` configuration
