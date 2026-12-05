@@ -98,23 +98,19 @@ final class BandwidthRTCTests: XCTestCase {
         XCTAssertTrue(calls.isEmpty)
     }
 
-    func testConnectCallsOnReady() async throws {
+    /// onReady carries what the gateway's `ready` notification carries.
+    func testGatewayReadyCallsOnReadyWithItsMetadata() async throws {
         let sig = MockSignalingClient()
-        sig.setMediaPreferencesResult = SetMediaPreferencesResult(
-            endpointId: "ep-xyz",
-            deviceId: "dev-abc",
-            publishSdpOffer: nil,
-            subscribeSdpOffer: nil
-        )
         let sut = makeSUT(signaling: sig)
 
-        var receivedMetadata: ReadyMetadata?
+        let receivedMetadata = LockedBox<ReadyMetadata?>(nil)
         sut.onReady = { metadata in
-            receivedMetadata = metadata
+            receivedMetadata.value = metadata
         }
-        try await sut.connect(authParams: validAuthParams)
+        try await connectThenReady(sut, sig, authParams: validAuthParams, ready: Data("{\"endpointId\":\"ep-xyz\",\"deviceId\":\"dev-abc\"}".utf8))
 
-        XCTAssertEqual(receivedMetadata?.endpointId, "ep-xyz")
+        await waitFor("onReady") { receivedMetadata.value?.endpointId == "ep-xyz" }
+        XCTAssertEqual(receivedMetadata.value?.deviceId, "dev-abc")
     }
 
     func testConnectInvalidTokenPropagatesError() async {
@@ -418,17 +414,24 @@ final class BandwidthRTCTests: XCTestCase {
         XCTAssertTrue(streamCallbackFired)
     }
 
-    func testCloseEventSetsNotConnected() async throws {
+    /// A close marks the client not connected while it recovers, and connected again once the
+    /// recovery brings the same session back.
+    func testCloseEventSetsNotConnectedWhileRecovering() async throws {
         let sig = MockSignalingClient()
         let sut = makeSUT(signaling: sig)
+        sut.recoveryClock = ManualRecoveryClock()
+        sig.holdRecoverSession = true
         try await sut.connect(authParams: validAuthParams)
 
-        // Simulate close event from signaling
         sig.triggerEvent("close")
 
-        // Give the async closure a tick to run
-        try await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertFalse(sut.isConnected)
+        await waitFor("recoverSession sent") { sig.isRecoverSessionPending }
+
+        sig.releaseRecoverSession(with: .success(sig.recoveredResult()))
+        // The client reads connected from the recovery's completion, just after the state is back
+        await waitFor("session back") { sut.lifecycle.currentState == .connected && sut.isConnected }
+        XCTAssertTrue(sut.isConnected)
     }
 
     // MARK: - CallKit Integration

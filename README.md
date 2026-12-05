@@ -61,9 +61,17 @@ class CallService {
             print("Connected — endpointId: \(metadata.endpointId ?? "unknown")")
         }
 
-        // Called if the WebSocket drops unexpectedly
-        client.onDisconnected = {
-            print("Disconnected from gateway")
+        // A lost connection is recovered by the SDK; these say when that starts and ends
+        client.onReconnecting = {
+            print("Reconnecting")
+        }
+        client.onReconnected = {
+            print("Reconnected")
+        }
+
+        // Called when the session could not be repaired automatically (see Reconnecting)
+        client.onDisconnected = { error in
+            print("Session needs attention: \(error.localizedDescription)")
         }
 
         // Connect and publish local microphone audio
@@ -72,8 +80,8 @@ class CallService {
         print("Publishing local audio: \(localStream.streamId)")
     }
 
-    func endCall() {
-        client.disconnect()
+    func endCall() async {
+        await client.disconnect()
     }
 }
 ```
@@ -87,33 +95,104 @@ class CallService {
 | `onReady` | Gateway signals the endpoint is ready to receive calls |
 | `onStreamAvailable` | A remote participant begins streaming audio |
 | `onStreamUnavailable` | A remote participant stops streaming |
-| `onRemoteDisconnected` | The remote side went away mid-call |
+| `onReconnecting` | The connection was lost and the SDK is reconnecting the session; once per loss, not per attempt |
+| `onReconnected` | The session reconnected; once per completed recovery, also when no stream survived. Not called when the recovery fails (`onDisconnected` is) |
+| `onStreamRecovered` | A stream survived the reconnection; audio resumes through the same stream, nothing to do |
+| `onRemoteDisconnected` | Deprecated and never called. Use `onReconnecting` / `onReconnected` for a lost connection and `onStreamUnavailable` for a call that ended |
 | `onDisconnected` | The session needs your attention and could not be repaired automatically (see Reconnecting) |
 | `onLocalAudioLevel` | Per-chunk Float32 mic samples (for visualization) |
 | `onRemoteAudioLevel` | Per-chunk Float32 remote playout samples (for visualization) |
 
-`onStreamAvailable` can fire at any time, including just after `hangupConnection()`: each stream is
-a call of its own, so present it or hang it up. The SDK remembers nothing about earlier hang-ups.
-On iOS with CallKit, use manual audio-session activation (`AudioProcessingOptions`
-`manualAudioSessionActivation`) so that nothing plays until CallKit activates the session.
+The session reconnects (`onReconnecting`, then `onReconnected`) and a stream is recovered
+(`onStreamRecovered`). At the end of a reconnection the callbacks come in this order: the
+`onStreamUnavailable` / `onStreamRecovered` calls, then `onReconnected`, then the
+`onStreamAvailable` of any call offered while reconnecting. These callbacks of a completed
+reconnection, and `onReconnecting`, are called on the main queue.
+
+Once `disconnect()` has started running, none of them is delivered. `disconnect()` is `async`: a
+`Task { await client.disconnect() }` started from inside one of these callbacks starts running
+later. From a main-actor Task that is after the rest of the current batch has been delivered;
+from another Task, some of the rest may still come first. This is the intended behaviour.
+
+Do not block the main thread waiting for `disconnect()`. On a connected session it reads the
+final call stats, whose result is delivered on the main queue; if the main thread is blocked,
+that read gives up after its own timeout and `disconnect()` completes after a short delay.
+
+`onReady` is called once per session, at the first `ready` the gateway sends for it; it is not
+called again after a reconnection. `connect()` returns once the session is set up and that first
+`ready` has arrived, after `onReady`. **This is later than in earlier releases**, where
+`connect()` returned as soon as the setup was answered. If the connection is lost after the setup
+is answered and before `ready`, the SDK recovers it inside `connect()` (`onReconnecting`, then
+`onReconnected`): `connect()` returns once the session is back, and throws the terminal error
+(the one `onDisconnected` gets) if it cannot be recovered. `disconnect()` while `connect()` waits makes it throw `notConnected`. There is no time
+limit on the wait for `ready` beyond the connection's own. `publish()` and the other actions can
+be called as soon as the setup has finished, also while `connect()` still waits for `ready`. An
+action whose request has not gone out when the connection is lost fails with `notConnected` and
+is not sent later. A `publish()` still in progress when you call `disconnect()` fails with
+`publishFailed("disconnect() was called while publishing")`, or with `notConnected` if its offer
+had been sent and the answer had not come yet; either way its media is released.
+
+### Where each callback is called
+
+| Callback | Queue |
+|---|---|
+| `onStreamAvailable` | The main queue |
+| `onStreamUnavailable` | The main queue; at a terminal end, the SDK's background task that then calls `onDisconnected` |
+| `onStreamRecovered` | The main queue |
+| `onReconnecting` | The main queue |
+| `onReconnected` | The main queue |
+| `onReady` | A background thread. When the session's first `ready` comes during a reconnection, `onReady` may come before or after `onReconnected` |
+| `onDisconnected` | `.reconnectFailed` and `.nonRetryableClose`: a background task, never the main queue. `.publishFailed`: a background queue, after the reconnection's other callbacks |
+| `onRemoteDisconnected` | Never called (deprecated) |
+| `onLocalAudioLevel`, `onRemoteAudioLevel` | The main queue |
+| `onDtmfSent` | The thread that called `sendDtmf`, before it returns |
+| `getCallStats` completion | The main queue; the calling thread when there is no session |
+
+An `onReconnecting` still waiting on the main queue when the session ends for good is not
+delivered. While the application keeps the main queue busy, the callbacks of a completed
+reconnection still waiting there are not ordered against the terminal end of a later loss, and can
+arrive after its `onDisconnected`.
+
+`onStreamAvailable` can fire at any time, including just after `hangupConnection()`: present or
+hang up every stream. With CallKit, use `AudioProcessingOptions.manualAudioSessionActivation`. An
+action made while reconnecting (`hangupConnection()`, `acceptStream()`, `declineStream()`,
+`publish()`, `requestOutboundConnection()`) fails with `notConnected`, and is not sent later; after
+`onStreamRecovered`, hang up again if the user ended the call meanwhile.
 
 ---
 
 ## Reconnecting
 
-If the gateway closes the websocket for any reason other than your own `disconnect()` call, the
-SDK reconnects on its own with exponential backoff (1s, doubling to a 16s ceiling, up to six
-attempts, jittered so clients dropped by the same event do not all retry in lockstep). Published
-streams are retained across the drop and re-attached to the new publishing peer connection with a
-single renegotiation, so an endpoint that was eligible for calls before the drop is eligible again
-afterwards. None of this reaches `onDisconnected` - it only fires once recovery is no longer
-possible:
+When the connection is lost for any reason other than your own `disconnect()` (the WebSocket
+closes or fails, the gateway's heartbeat stops, a peer connection fails, or the network changes),
+the SDK recovers the session by itself. It reconnects with the same device id, one attempt at a
+time, `recoveryAttemptInterval` apart (1 s by default), for up to `recoveryWindow` (60 s by
+default). The call streams you hold stay valid: a call that survived gets `onStreamRecovered` and
+its audio resumes through the same stream; a call that ended during the outage gets
+`onStreamUnavailable`. Published streams are offered again on the new connection.
 
-- **`.invalidToken` (HTTP 403) or `.endpointOccupied` (HTTP 409)** - the gateway refused the
-  handshake for a reason that will keep recurring, so no attempt is retried. `isConnected` is
-  false; call `connect()` again with a fresh token or once the other device is gone.
-- **`.reconnectFailed`** - every attempt failed. `isConnected` is false; call `connect()` again.
-- **`.publishFailed`** - the socket came back but the retained streams could not be restored.
+`onReconnecting` fires when the recovery starts and `onReconnected` when it completes. In between,
+`isConnected` is false and every action (`hangupConnection()`, `acceptStream()`,
+`declineStream()`, `publish()`, `requestOutboundConnection()`) fails at once with `notConnected`;
+nothing is queued, and DTMF is dropped. An `unpublish()` made while reconnecting, or still in
+progress when the connection is lost, ends locally: the stream's tracks stop and nothing is sent.
+A `publish()` whose offer was sent just before the connection was lost, with no answer yet,
+does not fail: its stream is offered again by the reconnection, and `publish()` returns it once
+the session is back (it throws the terminal error if the session cannot be recovered,
+`notConnected` if you call `disconnect()` meanwhile, and `publishFailed` if offering it again
+fails). A `connect()` made meanwhile waits for the outcome, and throws the terminal error if the
+session cannot be recovered.
+`disconnect()` returns at once, and nothing more is reported for the session.
+
+`onDisconnected` fires only when the SDK could not repair the session:
+
+- **`.reconnectFailed(cause)`** - the recovery window ended without a recovery (the cause names an
+  HTTP 403 or 409 refusal when there was one). The session has ended and every call stream got
+  `onStreamUnavailable` first; `isConnected` is false. Call `connect()` again.
+- **`.nonRetryableClose(code)`** - the gateway closed with a "do not retry" code (4401 or 4409).
+  The session has ended and every call stream got `onStreamUnavailable` first; `isConnected` is
+  false.
+- **`.publishFailed`** - the session came back but the published streams could not be restored.
   `isConnected` is still true; call `publish()` again yourself.
 
 ---
@@ -164,6 +243,10 @@ Passed as `options` to `connect(authParams:options:)`. All fields are optional.
 | `iceServers` | `[RTCIceServer]?` | `nil` | Custom STUN/TURN servers. Uses WebRTC defaults when `nil` |
 | `iceTransportPolicy` | `RTCIceTransportPolicy?` | `.all` | Restrict ICE candidate types (e.g. `.relay` to force TURN) |
 | `audioProcessing` | `AudioProcessingOptions` | See below | Audio session, sample rate, and buffer configuration |
+| `autoAccept` | `Bool` | `true` | Whether inbound calls are accepted at once or parked until `acceptStream()` / `declineStream()` |
+| `recoveryWindow` | `TimeInterval` | `60` | How long, in seconds, the SDK keeps trying to recover the session after a lost connection |
+| `recoveryAttemptInterval` | `TimeInterval` | `1` | Pause, in seconds, between a failed recovery attempt and the next |
+| `heartbeatTimeout` | `TimeInterval` | `10` | Seconds without a gateway heartbeat after which the connection is treated as lost |
 
 ### `AudioProcessingOptions`
 

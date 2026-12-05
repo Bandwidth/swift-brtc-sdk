@@ -183,8 +183,14 @@ final class ConcurrencyTests: XCTestCase {
             removedIds.append(id)
         }
 
+        // onStreamUnavailable is reported only for a stream the application was given
+        let factory = RTCPeerConnectionFactory()
+        for streamId in ["stream-1", "stream-2"] {
+            pcManager.onStreamAvailable?(factory.mediaStream(withStreamId: streamId), [.audio], nil)
+        }
         pcManager.onStreamUnavailable?("stream-1")
         pcManager.onStreamUnavailable?("stream-2")
+        pcManager.onStreamUnavailable?("never-announced")
 
         XCTAssertEqual(removedIds, ["stream-1", "stream-2"])
     }
@@ -212,26 +218,31 @@ final class ConcurrencyTests: XCTestCase {
         let sig = MockSignalingClient()
         let pcManager = MockPeerConnectionManager()
         let sut = makeSUT(signaling: sig, pcManager: pcManager)
+        sut.recoveryClock = ManualRecoveryClock()
+        let readyCount = LockedBox(0)
+        sut.onReady = { _ in readyCount.value += 1 }
         try await sut.connect(authParams: validAuthParams)
-
-        var readyCount = 0
-        sut.onReady = { _ in readyCount += 1 }
 
         // Fire ready then close in quick succession
         sig.triggerEvent("ready", data: "{}".data(using: .utf8)!)
         sig.triggerEvent("close")
 
-        try await Task.sleep(nanoseconds: 100_000_000)
-
-        // After close, should be disconnected
-        XCTAssertFalse(sut.isConnected)
+        // The close starts a recovery, which the default mocks let succeed
+        await waitFor("session recovered") {
+            sut.lifecycle.currentState == .connected && sig.recoverSessionCalls.count == 1 && sut.isConnected
+        }
+        XCTAssertTrue(sut.isConnected)
+        // The ready on the established session reached the app; the recovery adds none
+        XCTAssertEqual(readyCount.value, 1)
     }
 
     // MARK: - ICE State Change Callback Safety
 
-    func testSubscribeICEDisconnectedTriggersRemoteDisconnected() async throws {
+    /// A disconnect is usually transient and libwebrtc reconnects by itself: nothing changes.
+    func test_R131_subscribeICEDisconnectedChangesNothing() async throws {
+        let sig = MockSignalingClient()
         let pcManager = MockPeerConnectionManager()
-        let sut = makeSUT(pcManager: pcManager)
+        let sut = makeSUT(signaling: sig, pcManager: pcManager)
         try await sut.connect(authParams: validAuthParams)
 
         var remoteDisconnectedCalled = false
@@ -239,14 +250,22 @@ final class ConcurrencyTests: XCTestCase {
             remoteDisconnectedCalled = true
         }
 
-        // Simulate subscribe ICE disconnected
         pcManager.onSubscribingIceConnectionStateChange?(.disconnected)
-        XCTAssertTrue(remoteDisconnectedCalled)
+
+        XCTAssertFalse(remoteDisconnectedCalled)
+        XCTAssertTrue(sut.isConnected)
+        XCTAssertEqual(sut.lifecycle.currentState, .connected)
+        XCTAssertEqual(sig.connectCalledCount, 1)
     }
 
-    func testSubscribeICEFailedTriggersRemoteDisconnected() async throws {
+    /// A failed peer is a lost connection: a recovery starts, and onRemoteDisconnected (no longer
+    /// called) does not fire.
+    func test_R131_subscribeICEFailedStartsRecovery() async throws {
+        let sig = MockSignalingClient()
         let pcManager = MockPeerConnectionManager()
-        let sut = makeSUT(pcManager: pcManager)
+        let sut = makeSUT(signaling: sig, pcManager: pcManager)
+        sut.recoveryClock = ManualRecoveryClock()
+        sig.holdRecoverSession = true
         try await sut.connect(authParams: validAuthParams)
 
         var remoteDisconnectedCalled = false
@@ -254,12 +273,19 @@ final class ConcurrencyTests: XCTestCase {
             remoteDisconnectedCalled = true
         }
 
-        // Simulate subscribe ICE failed
         pcManager.onSubscribingIceConnectionStateChange?(.failed)
-        XCTAssertTrue(remoteDisconnectedCalled)
+
+        XCTAssertEqual(sut.lifecycle.currentState, .recovering)
+        XCTAssertFalse(remoteDisconnectedCalled)
+        await waitFor("recoverSession sent") { sig.isRecoverSessionPending }
+        XCTAssertEqual(sig.connectRecoverAttempts, [nil, 1])
+
+        sig.releaseRecoverSession(with: .success(sig.recoveredResult()))
+        await waitFor("session back") { sut.lifecycle.currentState == .connected }
+        XCTAssertFalse(remoteDisconnectedCalled)
     }
 
-    func testSubscribeICEConnectedDoesNotTriggerRemoteDisconnected() async throws {
+    func test_R131_subscribeICEConnectedDoesNotTriggerRemoteDisconnected() async throws {
         let pcManager = MockPeerConnectionManager()
         let sut = makeSUT(pcManager: pcManager)
         try await sut.connect(authParams: validAuthParams)
@@ -282,7 +308,7 @@ final class ConcurrencyTests: XCTestCase {
             for i in 0..<20 {
                 group.addTask {
                     if i % 2 == 0 {
-                        try? await sig.connect(authParams: RtcAuthParams(endpointToken: "tok-\(i)"), options: nil)
+                        try? await sig.connect(authParams: RtcAuthParams(endpointToken: "tok-\(i)"), options: nil, recoverAttempt: nil)
                     } else {
                         await sig.disconnect()
                     }
