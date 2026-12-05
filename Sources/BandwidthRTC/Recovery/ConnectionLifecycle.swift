@@ -498,10 +498,6 @@ final class ConnectionLifecycle: @unchecked Sendable {
     func connectSucceeded() -> ConnectSetupEnd {
         lock.lock()
         defer { lock.unlock() }
-        if leftSessionSerial == sessionSerial {
-            connectSetup.endSetup()
-            return .left
-        }
         if connectSetup.handOver == .pending {
             connectSetup.handOver = .claimed
             return .handedOver

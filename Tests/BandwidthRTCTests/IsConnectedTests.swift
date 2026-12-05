@@ -100,6 +100,14 @@ final class IsConnectedTests: XCTestCase {
     func testConnectStillInSetupWhenDisconnectReturnsFailsAndLeavesTheSessionDown() async throws {
         let h = RecoveryHarness()
         h.sig.readyAfterSetup = nil
+        // The setup answer carries both initial offers, so connect() answers them and the hold
+        // on answerSdp keeps it at the end of its setup
+        h.sig.setMediaPreferencesResult = SetMediaPreferencesResult(
+            endpointId: "mock-endpoint",
+            deviceId: "mock-device",
+            publishSdpOffer: SdpOffer(peerType: "publish", sdpOffer: "setup-publish-offer"),
+            subscribeSdpOffer: SdpOffer(peerType: "subscribe", sdpOffer: "setup-subscribe-offer")
+        )
         h.sig.holdAnswerSdp = true
         let sut = h.sut
         let authParams = h.authParams
