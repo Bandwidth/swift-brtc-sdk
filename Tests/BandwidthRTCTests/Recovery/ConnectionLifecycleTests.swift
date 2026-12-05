@@ -201,7 +201,9 @@ final class ConnectionLifecycleTests: XCTestCase {
         let connect = start {
             try await lifecycle.waitForRecoveryOutcome(releasingConnect: true)
         }
-        await assertThrew(connect, .notConnected)
+        // connect() fails with the terminal error onDisconnected gets
+        await assertThrew(connect, .nonRetryableClose(4401))
+        XCTAssertEqual(lifecycle.terminalError(ofSession: lifecycle.currentSession), .nonRetryableClose(4401))
     }
 
     func test_connectSucceeded_withNoHandOver_isConnected() {
@@ -786,7 +788,8 @@ final class ConnectionLifecycleTests: XCTestCase {
             let session = ending.currentSession
             ending.beginEnding(generation: ending.currentGeneration, error: .reconnectFailed("x"))
             XCTAssertTrue(ending.hasEndedForGood(session: session), name)
-            XCTAssertFalse(plain.hasEndedForGood(session: session), name)
+            // A reserved close of an established session ends it for good as it is decided
+            XCTAssertEqual(plain.hasEndedForGood(session: session), name == "idle", name)
 
             let firstReady = start {
                 try await ending.waitForFirstReady()

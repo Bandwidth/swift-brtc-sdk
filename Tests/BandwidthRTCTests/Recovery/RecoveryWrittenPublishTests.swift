@@ -223,4 +223,63 @@ final class RecoveryWrittenPublishTests: XCTestCase {
         }
         XCTAssertEqual(h.pcm.publishedStreamIds(), [], "the stream is taken back")
     }
+
+    /// A reserved close (4401) while connected, with no recovery, cuts a publish() whose offer is
+    /// written and waiting: publish() fails with the same terminal error onDisconnected gets, as
+    /// when the session ends during a recovery (R-135 (d), R-139 (c)).
+    func test_R135d_R139c_reservedCloseOutsideARecoveryFailsTheWrittenPublishWithTheTerminalError() async throws {
+        let h = RecoveryHarness()
+        h.recordReconnectCallbacks()
+        try await h.connect()
+        let release = holdTheFirstOffer(h)
+        let outcome = startPublish(h)
+        await waitFor("publish()'s offer written") { h.sig.offerSdpCallCount == 1 }
+
+        h.loseConnection(closeCode: 4401)
+        release.value = true
+        await waitFor("the terminal error") { h.events.errors.count == 1 }
+        await waitFor("publish() settled") { outcome.value != nil }
+
+        guard case .failure(let error)? = outcome.value else {
+            XCTFail("publish() returned for a session that ended")
+            return
+        }
+        XCTAssertEqual(h.events.errors, [.nonRetryableClose(4401)])
+        XCTAssertEqual(error as? BandwidthRTCError, .nonRetryableClose(4401), "the terminal error onDisconnected got, not \(error)")
+        XCTAssertEqual(h.sig.recoverSessionCalls.count, 0, "no recovery")
+        XCTAssertTrue(h.pcm.cleanupCalled || h.pcm.publishedStreamIds().isEmpty, "its media is released")
+    }
+
+    /// After a recovery whose republish failed, a later publish() whose offer is written and
+    /// waiting when disconnect() is called fails with `notConnected` (R-138 (d)), not with the
+    /// earlier recovery's republish error.
+    func test_R138d_R135h_afterAFailedRepublishALaterPublishCutByDisconnectFailsWithNotConnected() async throws {
+        let (h, first) = try await publishWrittenAtTheLoss(republishScript: {
+            throw BandwidthRTCError.signalingError("republish refused")
+        })
+        h.sig.releaseRecoverSession(with: .success(RecoveryHarness.recoveredResult()))
+        await waitFor("the first publish() settled") { first.value != nil }
+        await waitFor("session back") { h.state == .connected }
+
+        let release = LockedBox(false)
+        h.sig.offerSdpScript = {
+            while !release.value {
+                try? await Task.sleep(nanoseconds: 2_000_000)
+            }
+            throw BandwidthRTCError.webSocketDisconnected
+        }
+        let offersBefore = h.sig.offerSdpCallCount
+        let outcome = startPublish(h)
+        await waitFor("the later publish()'s offer written") { h.sig.offerSdpCallCount == offersBefore + 1 }
+
+        await h.sut.disconnect()
+        release.value = true
+        await waitFor("the later publish() settled") { outcome.value != nil }
+
+        guard case .failure(let error)? = outcome.value else {
+            XCTFail("publish() returned a stream after disconnect()")
+            return
+        }
+        XCTAssertEqual(error as? BandwidthRTCError, .notConnected, "not the earlier recovery's republish error: \(error)")
+    }
 }

@@ -127,13 +127,25 @@ final class ErrorCodesTests: XCTestCase {
 
     // MARK: - A connect() that fails, by moment
 
-    /// (e) The upgrade is refused (403, 409).
+    /// (e) The upgrade is refused (403, 409). On the real signaling client the socket's connect
+    /// returns before the upgrade is answered, so a refusal reaches connect() as it does in the
+    /// real client: the socket closes with that HTTP status, and the setup request waiting on it
+    /// fails with `webSocketDisconnected`. connect() throws that, and the one report is
+    /// `CONNECT_FAILED`. For connect() this is the path of (g); only the close's status differs.
     func test_R139e_refusedUpgradeFailsConnectAndIsReportedAsConnectFailed() async throws {
-        for refusal: BandwidthRTCError in [.invalidToken, .endpointOccupied] {
+        for statusCode in [403, 409] {
             let h = RecoveryHarness()
             h.recordReconnectCallbacks()
-            h.sig.shouldThrowOnConnect = refusal
-            await assertConnectFailsAndIsReportedOnce(h, thrown: refusal)
+            h.sig.shouldThrowOnSetMediaPreferences = BandwidthRTCError.webSocketDisconnected
+            let sig = h.sig
+            let record = sig.onCall
+            sig.onCall = { [weak sig] call in
+                record?(call)
+                if call == "setMediaPreferences" {
+                    sig?.triggerEvent("close", data: closeData(closeCode: nil, statusCode: statusCode))
+                }
+            }
+            await assertConnectFailsAndIsReportedOnce(h, thrown: .webSocketDisconnected)
         }
     }
 
