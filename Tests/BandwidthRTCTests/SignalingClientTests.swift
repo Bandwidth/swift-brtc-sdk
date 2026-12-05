@@ -408,8 +408,14 @@ final class SignalingClientTests: XCTestCase {
     /// nothing is written, also when it reaches the client much later. A request that started on
     /// the current connection is written.
     func test_R117f_applicationRequestFromAnEarlierConnectionIsNeverWritten() async throws {
-        let mockWS = MockWebSocket()
-        let sut = SignalingClient { _ in (mockWS, nil) }
+        // Each connect gets its own socket, so the second connection is open when the request
+        // from the first one arrives: only the connection it names can refuse it
+        let sockets = LockedBox<[MockWebSocket]>([])
+        let sut = SignalingClient { _ in
+            let socket = MockWebSocket()
+            sockets.value.append(socket)
+            return (socket, nil)
+        }
         let first = Task { try await sut.connect(authParams: self.validAuthParams, options: nil) }
         try await Task.sleep(nanoseconds: 50_000_000)
         first.cancel()
@@ -421,6 +427,9 @@ final class SignalingClientTests: XCTestCase {
         second.cancel()
         let current = await sut.currentConnectionNumber()
         XCTAssertNotEqual(startedOn, current, "each connect is a new connection")
+        XCTAssertEqual(sockets.value.count, 2, "a socket per connect")
+        let secondOpen = await sut.isConnected
+        XCTAssertTrue(secondOpen, "the second connection is open")
 
         let refused = LockedBox<Error?>(nil)
         let stale = Task {
@@ -432,7 +441,9 @@ final class SignalingClientTests: XCTestCase {
         }
         await waitFor("the request from the earlier connection settled") { refused.value != nil }
         XCTAssertEqual(refused.value as? BandwidthRTCError, .notConnected)
-        XCTAssertFalse(mockWS.sentStrings().contains(where: { $0.contains("stale-offer") }), "nothing written")
+        for (index, socket) in sockets.value.enumerated() {
+            XCTAssertFalse(socket.sentStrings().contains(where: { $0.contains("stale-offer") }), "nothing written on socket \(index + 1)")
+        }
 
         await sut.abandon()
         _ = await stale.value
