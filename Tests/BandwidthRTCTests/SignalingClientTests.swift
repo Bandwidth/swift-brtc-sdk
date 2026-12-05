@@ -152,7 +152,7 @@ final class SignalingClientTests: XCTestCase {
 
         // Start an RPC call that will block waiting for a response
         let rpcTask = Task<SetMediaPreferencesResult?, Never> {
-            try? await sut.setMediaPreferences()
+            try? await sut.setMediaPreferences(on: sut.currentConnectionNumber())
         }
         try await Task.sleep(nanoseconds: 20_000_000)
 
@@ -175,7 +175,7 @@ final class SignalingClientTests: XCTestCase {
 
         // Launch RPC call
         let rpcTask = Task {
-            try await sut.setMediaPreferences()
+            try await sut.setMediaPreferences(on: sut.currentConnectionNumber())
         }
         try await Task.sleep(nanoseconds: 20_000_000)
 
@@ -198,7 +198,7 @@ final class SignalingClientTests: XCTestCase {
         try await Task.sleep(nanoseconds: 50_000_000)
         connectTask.cancel()
 
-        let rpcTask = Task { try await sut.setMediaPreferences() }
+        let rpcTask = Task { try await sut.setMediaPreferences(on: sut.currentConnectionNumber()) }
         try await Task.sleep(nanoseconds: 20_000_000)
 
         let errorJson = """
@@ -219,7 +219,7 @@ final class SignalingClientTests: XCTestCase {
         try await Task.sleep(nanoseconds: 50_000_000)
         connectTask.cancel()
 
-        let rpcTask = Task { try await sut.setMediaPreferences() }
+        let rpcTask = Task { try await sut.setMediaPreferences(on: sut.currentConnectionNumber()) }
         try await Task.sleep(nanoseconds: 20_000_000)
 
         let errorJson = """
@@ -239,7 +239,7 @@ final class SignalingClientTests: XCTestCase {
 
     func testCallThrowsWhenNotConnected() async {
         let sut = SignalingClient { _ in (MockWebSocket(), nil) }
-        await XCTAssertThrowsErrorAsync(try await sut.setMediaPreferences()) { error in
+        await XCTAssertThrowsErrorAsync(try await sut.setMediaPreferences(on: sut.currentConnectionNumber())) { error in
             XCTAssertEqual(error as? BandwidthRTCError, .notConnected)
         }
     }
@@ -399,5 +399,93 @@ final class SignalingClientTests: XCTestCase {
 
         let closeInfo = try JSONDecoder().decode(WebSocketCloseInfo.self, from: receivedData ?? Data())
         XCTAssertNil(closeInfo.closeCode)
+    }
+
+    // MARK: - Application requests in flight across a loss (R-117 f)
+
+    /// An application action's request is tied to the connection it started on: after the
+    /// client has connected again (a recovery connect), it is refused with `notConnected` and
+    /// nothing is written, also when it reaches the client much later. A request that started on
+    /// the current connection is written.
+    func test_R117f_applicationRequestFromAnEarlierConnectionIsNeverWritten() async throws {
+        // Each connect gets its own socket, so the second connection is open when the request
+        // from the first one arrives: only the connection it names can refuse it
+        let sockets = LockedBox<[MockWebSocket]>([])
+        let sut = SignalingClient { _ in
+            let socket = MockWebSocket()
+            sockets.value.append(socket)
+            return (socket, nil)
+        }
+        let first = Task { try await sut.connect(authParams: self.validAuthParams, options: nil) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        first.cancel()
+        let startedOn = await sut.currentConnectionNumber()
+
+        await sut.abandon()
+        let second = Task { try await sut.connect(authParams: self.validAuthParams, options: nil, recoverAttempt: 2) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        second.cancel()
+        let current = await sut.currentConnectionNumber()
+        XCTAssertNotEqual(startedOn, current, "each connect is a new connection")
+        XCTAssertEqual(sockets.value.count, 2, "a socket per connect")
+        let secondOpen = await sut.isConnected
+        XCTAssertTrue(secondOpen, "the second connection is open")
+
+        let refused = LockedBox<Error?>(nil)
+        let stale = Task {
+            do {
+                _ = try await sut.offerSdp(sdpOffer: "stale-offer", peerType: "publish", on: startedOn)
+            } catch {
+                refused.value = error
+            }
+        }
+        await waitFor("the request from the earlier connection settled") { refused.value != nil }
+        XCTAssertEqual(refused.value as? BandwidthRTCError, .notConnected)
+        for (index, socket) in sockets.value.enumerated() {
+            XCTAssertFalse(socket.sentStrings().contains(where: { $0.contains("stale-offer") }), "nothing written on socket \(index + 1)")
+        }
+
+        await sut.abandon()
+        _ = await stale.value
+    }
+
+    /// A request marked with the connection it is made on is written.
+    func test_R117f_applicationRequestOnTheConnectionItStartedOnIsWritten() async throws {
+        let mockWS = MockWebSocket()
+        let sut = SignalingClient { _ in (mockWS, nil) }
+        let connectTask = Task { try await sut.connect(authParams: self.validAuthParams, options: nil) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        connectTask.cancel()
+        let current = await sut.currentConnectionNumber()
+
+        let appTask = Task {
+            _ = try? await sut.offerSdp(sdpOffer: "app-offer", peerType: "publish", on: current)
+        }
+        await waitFor("the application request written") { mockWS.sentStrings().contains(where: { $0.contains("app-offer") }) }
+        await sut.abandon()
+        _ = await appTask.value
+    }
+
+    /// A server notification is delivered with the number of the connection it arrived on, so a
+    /// handler can bind its answer to that connection (R-100, R-117 f).
+    func test_R100_R117f_notificationIsDeliveredWithTheConnectionItArrivedOn() async throws {
+        let mockWS = MockWebSocket()
+        let sut = SignalingClient { _ in (mockWS, nil) }
+        let seen = LockedBox<Int?>(nil)
+        let delivered = LockedBox(false)
+        await sut.onEvent("sdpOffer") { _ in
+            seen.value = SignalingRequestOrigin.deliveringConnection
+            delivered.value = true
+        }
+        let connectTask = Task { try await sut.connect(authParams: self.validAuthParams, options: nil) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        connectTask.cancel()
+        let current = await sut.currentConnectionNumber()
+
+        mockWS.enqueue(.string(#"{"jsonrpc":"2.0","method":"sdpOffer","params":{"peerType":"subscribe","sdpOffer":"v=0","sdpRevision":2}}"#))
+        await waitFor("the notification delivered") { delivered.value }
+
+        XCTAssertEqual(seen.value, current, "delivered with the connection it arrived on")
+        await sut.abandon()
     }
 }

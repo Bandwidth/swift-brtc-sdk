@@ -7,7 +7,16 @@ private let defaultGatewayURL = "wss://gateway.pv.prod.global.aws.bandwidth.com/
 private let sdkVersion = SDKVersion.current
 
 /// Ping interval in seconds.
-private let pingInterval: TimeInterval = 60
+private let defaultPingInterval: TimeInterval = 60
+
+/// How long a signaling `ping` request may go unanswered before the connection is treated as
+/// lost, in seconds. Matches the JS SDK's reply timeout.
+private let defaultPingReplyTimeout: TimeInterval = 45
+/// The reply timeout for every JSON-RPC request (45 s, as in the JavaScript and Kotlin SDKs).
+private let defaultRpcReplyTimeout: TimeInterval = 45
+
+/// HTTP status of a completed WebSocket upgrade.
+private let switchingProtocolsStatus = 101
 
 /// How often buffered SDK logs are sent to the gateway while connected, in seconds.
 private let defaultDiagnosticsFlushInterval: TimeInterval = 5 * 60
@@ -49,6 +58,9 @@ actor SignalingClient {
 
     // WebSocket state
     private var webSocket: (any WebSocketProtocol)?
+    /// The current connection's number: one more at every connect. A request is written only on
+    /// the connection it names (see `SignalingClientProtocol`).
+    private var connectionNumber = 0
     private var urlSession: URLSession?
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
@@ -59,10 +71,17 @@ actor SignalingClient {
     private let diagnosticsFlushInterval: TimeInterval
 
     /// Sent as the `uniqueId` query param on every connect(). The gateway derives the device
-    /// identity from it, so it must not change between connects. BandwidthRTCClient builds a new
-    /// SignalingClient after a session is torn down and passes its own per-instance id in; the
+    /// identity from it, so it never changes (every recovery connect included). BandwidthRTCClient
+    /// builds a new SignalingClient after a session is torn down and passes its own id in; the
     /// default only covers a client used on its own, where it is still one id per client.
     private let uniqueId: String
+
+    /// Seconds between signaling pings, and how long each may go unanswered. Overridable so
+    /// tests do not have to wait a minute.
+    private let pingInterval: TimeInterval
+    private let pingReplyTimeout: TimeInterval
+    /// How long any request may wait for its reply before it fails.
+    private let rpcReplyTimeout: TimeInterval
 
     // JSON-RPC request/response correlation
     private var pendingRequests: [String: CheckedContinuation<AnyCodable?, Error>] = [:]
@@ -83,8 +102,14 @@ actor SignalingClient {
         },
         diagnosticsFlushInterval: TimeInterval = defaultDiagnosticsFlushInterval,
         diagnostics: DiagnosticsBatcher = DiagnosticsBatcher(),
-        uniqueId: String = UUID().uuidString
+        uniqueId: String = UUID().uuidString,
+        pingInterval: TimeInterval = defaultPingInterval,
+        pingReplyTimeout: TimeInterval = defaultPingReplyTimeout,
+        rpcReplyTimeout: TimeInterval = defaultRpcReplyTimeout
     ) {
+        self.pingInterval = pingInterval
+        self.pingReplyTimeout = pingReplyTimeout
+        self.rpcReplyTimeout = rpcReplyTimeout
         self.webSocketFactory = webSocketFactory
         self.diagnosticsFlushInterval = diagnosticsFlushInterval
         self.diagnostics = diagnostics
@@ -100,6 +125,14 @@ actor SignalingClient {
     // MARK: - Connection
 
     func connect(authParams: RtcAuthParams, options: RtcOptions?) async throws {
+        try await connect(authParams: authParams, options: options, recoverAttempt: nil)
+    }
+
+    /// Opens the WebSocket. `recoverAttempt` is nil for the application's connect; for a recovery
+    /// connect it is the session's attempt count, sent as `recover=<n>`, and the caller's first RPC
+    /// on the socket must then be `recoverSession`.
+    @discardableResult
+    func connect(authParams: RtcAuthParams, options: RtcOptions?, recoverAttempt: Int?) async throws -> Int {
         guard !isConnected else { throw BandwidthRTCError.alreadyConnected }
 
         let baseURL = options?.websocketUrl ?? defaultGatewayURL
@@ -109,12 +142,16 @@ actor SignalingClient {
               components.host != nil else {
             throw BandwidthRTCError.connectionFailed("Invalid gateway URL")
         }
-        components.queryItems = [
+        var queryItems = [
             URLQueryItem(name: "client", value: "ios"),
             URLQueryItem(name: "sdkVersion", value: sdkVersion),
             URLQueryItem(name: "uniqueId", value: uniqueId),
             URLQueryItem(name: "endpointToken", value: authParams.endpointToken),
         ]
+        if let recoverAttempt {
+            queryItems.append(URLQueryItem(name: "recover", value: String(recoverAttempt)))
+        }
+        components.queryItems = queryItems
 
         guard let url = components.url else {
             throw BandwidthRTCError.connectionFailed("Invalid gateway URL")
@@ -124,8 +161,10 @@ actor SignalingClient {
         // once the socket is back.
         diagnostics.start()
 
-        log.debug("Gateway URL: \(url)")
-        log.info("Connecting to \(url.host ?? "unknown")")
+        // Log lines are also sent to the gateway in the diagnostics batch, so the token is
+        // replaced before the URL is logged.
+        log.debug("Gateway URL: \(Self.redactingToken(in: components))")
+        log.info("Connecting to \(url.host ?? "unknown")\(recoverAttempt.map { " (recovery attempt \($0))" } ?? "")")
 
         // Release anything left over from a previous session so a reconnect does not leak
         // receive/ping tasks or URLSessions.
@@ -136,6 +175,7 @@ actor SignalingClient {
 
         self.urlSession = session
         self.webSocket = ws
+        self.connectionNumber += 1
         self.isConnected = true
 
         // Start receiving messages
@@ -148,6 +188,7 @@ actor SignalingClient {
         startDiagnosticsLoop()
 
         log.debug("WebSocket connection initiated")
+        return connectionNumber
     }
 
     func disconnect() async {
@@ -172,6 +213,50 @@ actor SignalingClient {
             continuation.resume(throwing: BandwidthRTCError.webSocketDisconnected)
         }
         pendingRequests.removeAll()
+    }
+
+    func currentConnectionNumber() -> Int {
+        return connectionNumber
+    }
+
+    /// Drops the socket without telling the gateway anything: no `leave`, so the session can still
+    /// be resumed by a recovery. Used when the connection is already considered lost (a failed peer,
+    /// an abandoned recovery attempt). Pending requests fail; buffered diagnostics are kept for the
+    /// next socket.
+    func abandon() async {
+        log.info("Dropping the WebSocket without leave")
+        teardownTransport()
+        isConnected = false
+        for (_, continuation) in pendingRequests {
+            continuation.resume(throwing: BandwidthRTCError.webSocketDisconnected)
+        }
+        pendingRequests.removeAll()
+    }
+
+    /// Whether the current socket's upgrade has completed. A recovery attempt that has not got
+    /// this far when the recovery window ends is abandoned; one that has is left to finish.
+    /// See `SignalingClientProtocol.waitUntilCloseProcessed()`. An actor method runs only after the
+    /// step in progress, so its call is the wait; there is nothing else to do.
+    func waitUntilCloseProcessed() async {
+    }
+
+    func isSocketOpen() async -> Bool {
+        guard let response = webSocket?.response as? HTTPURLResponse else {
+            return false
+        }
+        return response.statusCode == switchingProtocolsStatus
+    }
+
+    /// The gateway URL as it may be logged: the endpoint token is replaced.
+    static func redactingToken(in components: URLComponents) -> String {
+        var redacted = components
+        redacted.queryItems = components.queryItems?.map { item in
+            guard item.name == "endpointToken" else {
+                return item
+            }
+            return URLQueryItem(name: item.name, value: "<redacted>")
+        }
+        return redacted.string ?? "<unprintable URL>"
     }
 
     /// Cancel the receive/ping loops and release the socket and its URLSession.
@@ -201,40 +286,48 @@ actor SignalingClient {
 
     // MARK: - RPC Methods
 
-    func setMediaPreferences(autoAccept: Bool = true) async throws -> SetMediaPreferencesResult {
-        let result = try await call(method: "setMediaPreferences", params: SetMediaPreferencesParams(autoAccept: autoAccept))
+    func setMediaPreferences(autoAccept: Bool = true, on connection: Int) async throws -> SetMediaPreferencesResult {
+        let result = try await call(method: "setMediaPreferences", params: SetMediaPreferencesParams(autoAccept: autoAccept), on: connection)
         guard let result else {
             return SetMediaPreferencesResult(endpointId: nil, deviceId: nil, publishSdpOffer: nil, subscribeSdpOffer: nil)
         }
         return try result.decode(SetMediaPreferencesResult.self)
     }
 
-    func offerSdp(sdpOffer: String, peerType: String) async throws -> OfferSdpResult {
+    func recoverSession(params: RecoverSessionParams, on connection: Int) async throws -> RecoverSessionResult {
+        let result = try await call(method: "recoverSession", params: params, on: connection)
+        guard let result else {
+            throw BandwidthRTCError.sdpNegotiationFailed("No result from recoverSession")
+        }
+        return try result.decode(RecoverSessionResult.self)
+    }
+
+    func offerSdp(sdpOffer: String, peerType: String, on connection: Int) async throws -> OfferSdpResult {
         let params = OfferSdpParams(sdpOffer: sdpOffer, peerType: peerType)
-        let result = try await call(method: "offerSdp", params: params)
+        let result = try await call(method: "offerSdp", params: params, on: connection)
         guard let result else {
             throw BandwidthRTCError.sdpNegotiationFailed("No result from offerSdp")
         }
         return try result.decode(OfferSdpResult.self)
     }
 
-    func answerSdp(sdpAnswer: String, peerType: String) async throws {
+    func answerSdp(sdpAnswer: String, peerType: String, on connection: Int) async throws {
         let params = AnswerSdpParams(peerType: peerType, sdpAnswer: sdpAnswer)
-        _ = try await call(method: "answerSdp", params: params)
+        _ = try await call(method: "answerSdp", params: params, on: connection)
     }
 
-    func requestOutboundConnection(id: String, type: EndpointType) async throws -> OutboundConnectionResult {
+    func requestOutboundConnection(id: String, type: EndpointType, on connection: Int) async throws -> OutboundConnectionResult {
         let params = RequestOutboundConnectionParams(id: id, type: type)
-        let result = try await call(method: "requestOutboundConnection", params: params)
+        let result = try await call(method: "requestOutboundConnection", params: params, on: connection)
         guard let result else {
             return OutboundConnectionResult(accepted: false)
         }
         return try result.decode(OutboundConnectionResult.self)
     }
 
-    func hangupConnection(endpoint: String, type: EndpointType) async throws -> HangupResult {
+    func hangupConnection(endpoint: String, type: EndpointType, on connection: Int) async throws -> HangupResult {
         let params = HangupConnectionParams(endpoint: endpoint, type: type)
-        let result = try await call(method: "hangupConnection", params: params)
+        let result = try await call(method: "hangupConnection", params: params, on: connection)
         guard let result else {
             return HangupResult(result: nil)
         }
@@ -246,18 +339,24 @@ actor SignalingClient {
         return try result.decode(HangupResult.self)
     }
 
-    func acceptStream() async throws {
-        _ = try await call(method: "acceptStream", params: EmptyParams())
+    func acceptStream(on connection: Int) async throws {
+        _ = try await call(method: "acceptStream", params: EmptyParams(), on: connection)
     }
 
-    func declineStream() async throws {
-        _ = try await call(method: "declineStream", params: EmptyParams())
+    func declineStream(on connection: Int) async throws {
+        _ = try await call(method: "declineStream", params: EmptyParams(), on: connection)
     }
 
     // MARK: - Private: JSON-RPC Call/Notify
 
-    private func call<P: Encodable>(method: String, params: P) async throws -> AnyCodable? {
+    private func call<P: Encodable>(method: String, params: P, on connection: Int) async throws -> AnyCodable? {
         guard let webSocket, isConnected else {
+            throw BandwidthRTCError.notConnected
+        }
+        // A request is written only on the connection it names: after that connection is lost it
+        // fails with notConnected and is never sent, on a recovery's connection or later
+        guard connection == connectionNumber else {
+            log.info("RPC \(method) refused: it belongs to connection \(connection), the current one is \(connectionNumber)")
             throw BandwidthRTCError.notConnected
         }
 
@@ -268,15 +367,25 @@ actor SignalingClient {
 
         log.debug("RPC call: \(method) id=\(id)")
 
+        let replyTimeout = rpcReplyTimeout
         return try await withCheckedThrowingContinuation { continuation in
             pendingRequests[id] = continuation
 
             webSocket.send(.string(message)) { [weak self] error in
                 if let error {
                     Task { [weak self] in
-                        await self?.failPendingRequest(id: id, error: error)
+                        await self?.handleSendError(error, requestId: id, method: method, from: webSocket)
                     }
                 }
+            }
+            // Every request has a bounded wait: one that is not answered within the reply
+            // timeout fails (a no-op if the reply, or a socket failure, came first)
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(replyTimeout * 1_000_000_000))
+                await self?.failPendingRequest(
+                    id: id,
+                    error: BandwidthRTCError.signalingError("No reply to \(method) within \(Int(replyTimeout))s")
+                )
             }
         }
     }
@@ -316,6 +425,24 @@ actor SignalingClient {
         }
     }
 
+    /// A request's write failed: the socket can no longer carry the session. The request fails
+    /// with `notConnected`, the SDK's signal to an application action that the connection is
+    /// gone and the action can be made again once the session is back; only the setup's
+    /// setMediaPreferences keeps the write's own error, which connect() throws as it always has.
+    /// In the same step the socket is handled as closed (`handleReceiveError`: the other pending
+    /// requests fail and the close is reported, with the socket's close code if it has one). So a
+    /// caller that judges the failed request after a call into this client finds the loss already
+    /// decided, as for a close the receive loop reports. A socket a newer connect() has replaced
+    /// is not handled as closed.
+    private func handleSendError(_ error: Error, requestId id: String, method: String, from socket: any WebSocketProtocol) {
+        failPendingRequest(id: id, error: method == "setMediaPreferences" ? error : BandwidthRTCError.notConnected)
+        guard socket === webSocket else {
+            return
+        }
+        log.error("WebSocket write failed: \(error.localizedDescription)")
+        handleReceiveError(error, from: socket)
+    }
+
     // MARK: - Private: WebSocket Receive Loop
 
     private func startReceiveLoop() {
@@ -325,7 +452,7 @@ actor SignalingClient {
                 guard let ws = await self.webSocket else { break }
                 do {
                     let message = try await ws.receive()
-                    await self.handleMessage(message)
+                    await self.handleMessage(message, from: ws)
                 } catch {
                     // Pass the socket this specific receive() call was watching, not whatever
                     // self.webSocket happens to be by the time this catch runs - a stale loop
@@ -338,7 +465,13 @@ actor SignalingClient {
         }
     }
 
-    private func handleMessage(_ message: URLSessionWebSocketTask.Message) {
+    private func handleMessage(_ message: URLSessionWebSocketTask.Message, from socket: any WebSocketProtocol) {
+        // A message read from a socket a newer connect() has replaced belongs to a connection that
+        // is gone: it is not delivered as if it came from the current one
+        guard socket === webSocket else {
+            log.debug("Ignoring a message from a WebSocket a newer connect() already replaced")
+            return
+        }
         let data: Data
         switch message {
         case .string(let text):
@@ -391,8 +524,15 @@ actor SignalingClient {
         guard let method = notification.method else { return }
         log.debug("Server notification: \(method)")
 
-        // Extract the params portion and re-encode for the handler
-        if let handler = eventHandlers[method] {
+        // Extract the params portion and re-encode for the handler. The handler runs with the
+        // number of the connection the notification arrived on (`deliveringConnection`).
+        if let registered = eventHandlers[method] {
+            let connection = connectionNumber
+            let handler: (Data) -> Void = { data in
+                SignalingRequestOrigin.$deliveringConnection.withValue(connection) {
+                    registered(data)
+                }
+            }
             if let params = notification.params {
                 if let paramsData = try? JSONSerialization.data(withJSONObject: params.value) {
                     handler(paramsData)
@@ -446,29 +586,61 @@ actor SignalingClient {
     // MARK: - Private: Ping Keepalive
 
     private func startPingLoop() {
+        let interval = pingInterval
         pingTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: UInt64(pingInterval * 1_000_000_000))
+                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
                 guard !Task.isCancelled, let self else { break }
-                await self.sendPing()
+                await self.pingAndAwaitReply()
             }
         }
     }
 
-    private func sendPing() {
-        sendNotification(method: "ping", params: EmptyParams())
+    /// Sends `ping` as a request and waits up to `pingReplyTimeout` for any reply. Any answer,
+    /// including an RPC error, proves the gateway is reachable. With no answer in time the socket
+    /// is cancelled, which surfaces through the receive loop as an ordinary close, so the caller
+    /// handles it like any other lost connection.
+    private func pingAndAwaitReply() async {
+        guard let socket = webSocket, isConnected else {
+            return
+        }
+        let replied = PingReplyFlag()
+        // This connection's: a ping that only gets to run after a newer connect() is not written
+        // on the newer connection
+        let connection = connectionNumber
+        Task { [weak self] in
+            // Any answer counts, an RPC error included; a request that failed without an answer
+            // (the reply timeout, a dropped socket) does not
+            do {
+                _ = try await self?.call(method: "ping", params: EmptyParams(), on: connection)
+                replied.set()
+            } catch BandwidthRTCError.rpcError {
+                replied.set()
+            } catch {
+                return
+            }
+        }
         log.debug("Ping sent")
+        try? await Task.sleep(nanoseconds: UInt64(pingReplyTimeout * 1_000_000_000))
+        guard !Task.isCancelled, !replied.isSet, socket === webSocket, isConnected else {
+            return
+        }
+        log.warn("No reply to ping within \(Int(pingReplyTimeout))s - treating the connection as lost")
+        socket.cancel(with: .goingAway, reason: nil)
     }
 
     // MARK: - Private: Diagnostics
 
     private func startDiagnosticsLoop() {
         let intervalNanoseconds = UInt64(diagnosticsFlushInterval * 1_000_000_000)
+        // The loop belongs to this connection: a flush that only gets to run after a newer
+        // connect() does not write on the newer connection (the newer one has its own loop)
+        let connection = connectionNumber
         diagnosticsTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: intervalNanoseconds)
                 guard !Task.isCancelled, let self else { break }
-                await self.flushDiagnostics()
+                await self.flushDiagnostics(onlyOn: connection)
             }
         }
     }
@@ -477,8 +649,11 @@ actor SignalingClient {
     /// an empty batch, and leaves the buffer alone while there is no socket to send it on. A failed
     /// send is logged and its batch dropped; that log only lands in the buffer for the next flush,
     /// so a failure can never trigger another send.
-    private func flushDiagnostics() async {
+    private func flushDiagnostics(onlyOn connection: Int? = nil) async {
         guard isConnected, webSocket != nil else { return }
+        if let connection, connection != connectionNumber {
+            return
+        }
         let logs = diagnostics.drain()
         guard !logs.isEmpty else { return }
 
@@ -493,6 +668,24 @@ actor SignalingClient {
             }
             DispatchQueue.global().asyncAfter(deadline: .now() + diagnosticsSendTimeout) { once.resume() }
         }
+    }
+}
+
+/// Set once a ping has been answered (or has failed outright); read by the ping timeout check.
+private final class PingReplyFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    func set() {
+        lock.lock()
+        value = true
+        lock.unlock()
+    }
+
+    var isSet: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
     }
 }
 

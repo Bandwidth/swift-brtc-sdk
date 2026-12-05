@@ -10,7 +10,136 @@ final class MockPeerConnectionManager: @unchecked Sendable, PeerConnectionManage
     var onStreamAvailable: ((RTCMediaStream, [MediaType], TrackMetadata?) -> Void)?
     var onStreamUnavailable: ((String) -> Void)?
     var onSubscribingIceConnectionStateChange: ((RTCIceConnectionState) -> Void)?
+    var onPublishingIceConnectionStateChange: ((RTCIceConnectionState) -> Void)?
     var onDtmfSent: ((DtmfSentEvent) -> Void)?
+    var onHeartbeat: (() -> Void)?
+
+    // MARK: - Recovery support
+
+    var waitForSubscribeIceConnectedCallCount = 0
+    var shouldThrowOnWaitForSubscribeIce: Error? = nil
+    /// Runs inside waitForSubscribeIceConnected, before it returns or throws.
+    var onWaitForSubscribeIce: (() -> Void)?
+    /// track id -> mid reported by subscribeMids().
+    var subscribeMidsResult: [String: String] = [:]
+
+    /// When true, waitForSubscribeIceConnected waits (after onWaitForSubscribeIce ran) until
+    /// `releaseSubscribeIce` lets it return or throw. Stands in for new peers still connecting.
+    var holdSubscribeIce: Bool {
+        get {
+            iceHoldLock.lock()
+            defer {
+                iceHoldLock.unlock()
+            }
+            return holdsSubscribeIce
+        }
+        set {
+            iceHoldLock.lock()
+            holdsSubscribeIce = newValue
+            iceHoldLock.unlock()
+        }
+    }
+    private let iceHoldLock = NSLock()
+    private var holdsSubscribeIce = false
+    private var pendingSubscribeIce: CheckedContinuation<Void, Error>?
+
+    func waitForSubscribeIceConnected() async throws {
+        waitForSubscribeIceConnectedCallCount += 1
+        onWaitForSubscribeIce?()
+        if holdSubscribeIce {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                iceHoldLock.lock()
+                pendingSubscribeIce = continuation
+                iceHoldLock.unlock()
+            }
+        }
+        if let error = shouldThrowOnWaitForSubscribeIce { throw error }
+    }
+
+    var isSubscribeIcePending: Bool {
+        iceHoldLock.lock()
+        defer {
+            iceHoldLock.unlock()
+        }
+        return pendingSubscribeIce != nil
+    }
+
+    /// Lets a held waitForSubscribeIceConnected return, or throw `error`.
+    func releaseSubscribeIce(throwing error: Error? = nil) {
+        iceHoldLock.lock()
+        let pending = pendingSubscribeIce
+        pendingSubscribeIce = nil
+        iceHoldLock.unlock()
+        if let error {
+            pending?.resume(throwing: error)
+        } else {
+            pending?.resume()
+        }
+    }
+
+    var beginPeerReplacementCallCount = 0
+    var closeRetiredPeerConnectionsCallCount = 0
+    var shouldThrowOnBeginPeerReplacement: Error? = nil
+    /// Order of peer lifecycle calls, to check that a recovery attaches new tracks before the
+    /// previous peers close.
+    var peerEvents: [String] = []
+    /// Called with a short name for each peer lifecycle call as it happens
+    /// ("beginPeerReplacement", "closeRetiredPeerConnections", "resetPeerConnections",
+    /// "cleanup", "sendDtmf(<tone>)"), so a test can order them against signaling calls and
+    /// the SDK's callbacks.
+    var onPeerEvent: ((String) -> Void)?
+    /// Runs inside answerInitialOffer, before it returns or throws. A test delivers the remote
+    /// streams of a recovered subscribe offer from here, the way the real manager delivers them
+    /// while the offer is applied.
+    var onAnswerInitialOffer: ((PeerConnectionType) -> Void)?
+
+    func beginPeerReplacement() throws {
+        beginPeerReplacementCallCount += 1
+        peerEvents.append("beginPeerReplacement")
+        onPeerEvent?("beginPeerReplacement")
+        if let error = shouldThrowOnBeginPeerReplacement { throw error }
+    }
+
+    func closeRetiredPeerConnections() {
+        closeRetiredPeerConnectionsCallCount += 1
+        peerEvents.append("closeRetiredPeerConnections")
+        onPeerEvent?("closeRetiredPeerConnections")
+    }
+
+    func publishedStreamIds() -> [String] {
+        return knownStreamIds.sorted()
+    }
+
+    func subscribeMids() -> [String: String] {
+        return subscribeMidsResult
+    }
+
+    func makeRemoteStreamContainer(streamId: String) -> RTCMediaStream {
+        return Self.sharedFactory.mediaStream(withStreamId: streamId)
+    }
+
+    /// A stand-in for a remote audio track; a local track from the shared factory, since tests
+    /// cannot negotiate a real remote one.
+    func makeTrack(id: String) -> RTCAudioTrack {
+        let source = Self.sharedFactory.audioSource(with: nil)
+        return Self.sharedFactory.audioTrack(with: source, trackId: id)
+    }
+
+    /// A stream as the subscribe peer would deliver it in didAdd: its own stream object (not the
+    /// SDK's container) holding one track.
+    func makeDeliveredStream(streamId: String, trackId: String) -> RTCMediaStream {
+        let stream = Self.sharedFactory.mediaStream(withStreamId: streamId)
+        stream.addAudioTrack(makeTrack(id: trackId))
+        return stream
+    }
+
+    /// Delivers a remote stream the way the real manager does: on the main queue.
+    func deliverRemoteStream(streamId: String, trackId: String, metadata: TrackMetadata? = nil) {
+        let stream = makeDeliveredStream(streamId: streamId, trackId: trackId)
+        DispatchQueue.main.async { [weak self] in
+            self?.onStreamAvailable?(stream, [.audio], metadata)
+        }
+    }
 
     // MARK: - Configuration
 
@@ -49,6 +178,8 @@ final class MockPeerConnectionManager: @unchecked Sendable, PeerConnectionManage
     var getCallStatsCleanupCallCountArgs: [Int] = []
     /// resetPeerConnections() calls seen so far each time getCallStats ran.
     var getCallStatsResetCallCountArgs: [Int] = []
+    /// beginPeerReplacement() calls seen so far each time getCallStats ran.
+    var getCallStatsBeginPeerReplacementCallCountArgs: [Int] = []
     /// When false, getCallStats never calls its completion, like a read on a closed peer connection.
     var getCallStatsCompletes = true
     var cleanupCalled = false
@@ -61,10 +192,14 @@ final class MockPeerConnectionManager: @unchecked Sendable, PeerConnectionManage
     var handleSubscribeSdpOfferGetCallStatsCallCountArgs: [Int] = []
     /// Runs while a subscribe offer is being applied, to stand in for what the offer does to the media.
     var onHandleSubscribeSdpOffer: (() -> Void)?
+    /// The `trackMetadata` of the subscribe offer being applied (or last applied), as the SDK
+    /// decoded it from the gateway's notification. Set before `onHandleSubscribeSdpOffer` runs.
+    private(set) var handleSubscribeSdpOfferMetadataArg: [String: TrackMetadata]?
     var answerInitialOfferCallCount = 0
     var handlePublishSdpOfferCallCount = 0
     var handlePublishSdpOfferRevisionArg: Int? = nil
     var removeLocalTracksCallCount = 0
+    var createPublishOfferCallCount = 0
 
     // MARK: - WebRTC factory for creating stub objects
 
@@ -92,6 +227,7 @@ final class MockPeerConnectionManager: @unchecked Sendable, PeerConnectionManage
 
     func resetPeerConnections() throws {
         resetPeerConnectionsCallCount += 1
+        onPeerEvent?("resetPeerConnections")
         if let error = shouldThrowOnResetPeerConnections { throw error }
     }
 
@@ -101,16 +237,56 @@ final class MockPeerConnectionManager: @unchecked Sendable, PeerConnectionManage
         return retainedStreamCount
     }
 
+    /// When true, waitForPublishIceConnected waits for `releasePublishIce`.
+    var holdPublishIce = false
+    private var pendingPublishIce: CheckedContinuation<Void, Never>?
+
+    var isPublishIcePending: Bool {
+        iceHoldLock.lock()
+        defer {
+            iceHoldLock.unlock()
+        }
+        return pendingPublishIce != nil
+    }
+
+    /// Lets a held waitForPublishIceConnected return.
+    func releasePublishIce() {
+        iceHoldLock.lock()
+        let pending = pendingPublishIce
+        pendingPublishIce = nil
+        iceHoldLock.unlock()
+        pending?.resume()
+    }
+
     func waitForPublishIceConnected() async throws {
         waitForPublishIceConnectedCallCount += 1
+        if holdPublishIce {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                iceHoldLock.lock()
+                pendingPublishIce = continuation
+                iceHoldLock.unlock()
+            }
+        }
         if let error = shouldThrowOnWaitForIce { throw error }
         if waitForIceDelayMs > 0 {
             try? await Task.sleep(nanoseconds: waitForIceDelayMs * 1_000_000)
         }
     }
 
-    func answerInitialOffer(sdpOffer: String, pcType: PeerConnectionType) async throws -> String {
+    /// The caller details passed with each subscribe answerInitialOffer, in order.
+    private(set) var answerInitialSubscribeMetadataArgs: [(metadata: [String: TrackMetadata]?, streamMetadata: [String: TrackMetadata]?)] = []
+
+    func answerInitialOffer(
+        sdpOffer: String,
+        pcType: PeerConnectionType,
+        metadata: [String: TrackMetadata]?,
+        streamMetadata: [String: TrackMetadata]?
+    ) async throws -> String {
         answerInitialOfferCallCount += 1
+        if pcType == .subscribe {
+            answerInitialSubscribeMetadataArgs.append((metadata: metadata, streamMetadata: streamMetadata))
+        }
+        onAnswerInitialOffer?(pcType)
         if let error = shouldThrowOnAnswerInitialOffer { throw error }
         return answerInitialOfferResult
     }
@@ -119,6 +295,9 @@ final class MockPeerConnectionManager: @unchecked Sendable, PeerConnectionManage
     /// given id was ever actually published - mirroring the real manager's behavior for an
     /// unknown/already-removed stream.
     private(set) var knownStreamIds: Set<String> = []
+    /// Every local stream `addLocalTracks` returned, by stream id, so a test can check that the
+    /// object the application holds is the one still published.
+    private(set) var localStreams: [String: RTCMediaStream] = [:]
 
     func addLocalTracks(audio: Bool) -> RTCMediaStream {
         addLocalTracksAudioArg = audio
@@ -126,6 +305,7 @@ final class MockPeerConnectionManager: @unchecked Sendable, PeerConnectionManage
         retainedStreamCount += 1
         let stream = Self.sharedFactory.mediaStream(withStreamId: "mock-\(UUID().uuidString)")
         knownStreamIds.insert(stream.streamId)
+        localStreams[stream.streamId] = stream
         return stream
     }
 
@@ -140,6 +320,15 @@ final class MockPeerConnectionManager: @unchecked Sendable, PeerConnectionManage
     }
 
     func createPublishOffer() async throws -> String {
+        createPublishOfferCallCount += 1
+        if holdCreatePublishOffer {
+            holdCreatePublishOffer = false
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                iceHoldLock.lock()
+                pendingCreatePublishOffer = continuation
+                iceHoldLock.unlock()
+            }
+        }
         if let error = shouldThrowOnCreatePublishOffer { throw error }
         return createPublishOfferResult
     }
@@ -155,14 +344,112 @@ final class MockPeerConnectionManager: @unchecked Sendable, PeerConnectionManage
     ) async throws -> String {
         handleSubscribeSdpOfferCallCount += 1
         handleSubscribeSdpOfferGetCallStatsCallCountArgs.append(getCallStatsCallCount)
+        handleSubscribeSdpOfferMetadataArg = metadata
         onHandleSubscribeSdpOffer?()
+        if holdSubscribeOffer {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                iceHoldLock.lock()
+                pendingSubscribeOffer = continuation
+                iceHoldLock.unlock()
+            }
+        }
         if let error = shouldThrowOnHandleSubscribeSdpOffer { throw error }
         return handleSubscribeSdpOfferResult
+    }
+
+    /// When true, handleSubscribeSdpOffer waits (after onHandleSubscribeSdpOffer ran) until
+    /// `releaseSubscribeOffer` lets it return or throw. Stands in for a gateway offer that is
+    /// still being applied, so its answer has not been sent.
+    var holdSubscribeOffer: Bool {
+        get {
+            iceHoldLock.lock()
+            defer {
+                iceHoldLock.unlock()
+            }
+            return holdsSubscribeOffer
+        }
+        set {
+            iceHoldLock.lock()
+            holdsSubscribeOffer = newValue
+            iceHoldLock.unlock()
+        }
+    }
+    private var holdsSubscribeOffer = false
+    private var pendingSubscribeOffer: CheckedContinuation<Void, Error>?
+
+    var isSubscribeOfferPending: Bool {
+        iceHoldLock.lock()
+        defer {
+            iceHoldLock.unlock()
+        }
+        return pendingSubscribeOffer != nil
+    }
+
+    /// Lets a held handleSubscribeSdpOffer return, or throw `error`.
+    func releaseSubscribeOffer(throwing error: Error? = nil) {
+        iceHoldLock.lock()
+        let pending = pendingSubscribeOffer
+        pendingSubscribeOffer = nil
+        iceHoldLock.unlock()
+        if let error {
+            pending?.resume(throwing: error)
+        } else {
+            pending?.resume()
+        }
+    }
+
+    /// When true, handlePublishSdpOffer waits for `releasePublishOffer`: a gateway publish offer
+    /// still being applied.
+    var holdPublishOffer = false
+    private var pendingPublishOffer: CheckedContinuation<Void, Never>?
+
+    var isPublishOfferPending: Bool {
+        iceHoldLock.lock()
+        defer {
+            iceHoldLock.unlock()
+        }
+        return pendingPublishOffer != nil
+    }
+
+    func releasePublishOffer() {
+        iceHoldLock.lock()
+        let pending = pendingPublishOffer
+        pendingPublishOffer = nil
+        iceHoldLock.unlock()
+        pending?.resume()
+    }
+
+    /// When true, createPublishOffer waits for `releaseCreatePublishOffer` (then sets itself
+    /// false): holds a publish negotiation, such as the republish, before its offer is sent.
+    var holdCreatePublishOffer = false
+    private var pendingCreatePublishOffer: CheckedContinuation<Void, Never>?
+
+    var isCreatePublishOfferPending: Bool {
+        iceHoldLock.lock()
+        defer {
+            iceHoldLock.unlock()
+        }
+        return pendingCreatePublishOffer != nil
+    }
+
+    func releaseCreatePublishOffer() {
+        iceHoldLock.lock()
+        let pending = pendingCreatePublishOffer
+        pendingCreatePublishOffer = nil
+        iceHoldLock.unlock()
+        pending?.resume()
     }
 
     func handlePublishSdpOffer(sdpOffer: String, sdpRevision: Int?) async throws -> String {
         handlePublishSdpOfferCallCount += 1
         handlePublishSdpOfferRevisionArg = sdpRevision
+        if holdPublishOffer {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                iceHoldLock.lock()
+                pendingPublishOffer = continuation
+                iceHoldLock.unlock()
+            }
+        }
         if let error = shouldThrowOnHandlePublishSdpOffer { throw error }
         return handlePublishSdpOfferResult
     }
@@ -177,11 +464,13 @@ final class MockPeerConnectionManager: @unchecked Sendable, PeerConnectionManage
         sendDtmfDurationArg = duration
         sendDtmfInterToneGapArg = interToneGap
         sendDtmfCallCount += 1
+        onPeerEvent?("sendDtmf(\(tone))")
     }
 
     func cleanup() {
         cleanupCalled = true
         cleanupCallCount += 1
+        onPeerEvent?("cleanup")
         retainedStreamCount = 0
         knownStreamIds.removeAll()
     }
@@ -196,6 +485,7 @@ final class MockPeerConnectionManager: @unchecked Sendable, PeerConnectionManage
         getCallStatsPreviousInboundBytesArgs.append(previousInboundBytes)
         getCallStatsCleanupCallCountArgs.append(cleanupCallCount)
         getCallStatsResetCallCountArgs.append(resetPeerConnectionsCallCount)
+        getCallStatsBeginPeerReplacementCallCountArgs.append(beginPeerReplacementCallCount)
         if getCallStatsCompletes {
             completion(getCallStatsResult)
         }
