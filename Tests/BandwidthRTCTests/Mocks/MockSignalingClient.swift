@@ -367,6 +367,10 @@ final class MockSignalingClient: @unchecked Sendable, SignalingClientProtocol {
         outboundPending?.resume(throwing: BandwidthRTCError.webSocketDisconnected)
     }
 
+    /// The mock reports a close (`triggerEvent("close")`) at once, so there is nothing to wait for.
+    func waitUntilCloseProcessed() async {
+    }
+
     func isSocketOpen() async -> Bool {
         lock.lock()
         defer { lock.unlock() }

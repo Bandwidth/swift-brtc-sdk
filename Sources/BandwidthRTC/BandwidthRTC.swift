@@ -507,10 +507,8 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             try await negotiateSession(sig: sig, authParams: authParams)
         } catch {
             if lifecycle.isSetupAnswered {
-                // A closing socket fails the requests waiting for a reply and reports the close in
-                // one step of the signaling client. Any call into the client returns only after
-                // that step, so a close behind this failure has been decided before it is judged.
-                _ = await sig.isSocketOpen()
+                // A close behind this failure has been decided before it is judged
+                await sig.waitUntilCloseProcessed()
             }
             if lifecycle.claimConnectHandOver() {
                 // A loss after the setup reply started a recovery: the session and its socket are
@@ -2010,9 +2008,8 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         of stream: RTCMediaStream,
         signalingClient: any SignalingClientProtocol
     ) async throws -> RTCMediaStream {
-        // The signaling client fails the waiting request and reports its socket's close in one
-        // step: once this call returns, that loss has been decided
-        _ = await signalingClient.isSocketOpen()
+        // The loss behind the failed request has been decided
+        await signalingClient.waitUntilCloseProcessed()
         var outcome: Error?
         do {
             try await lifecycle.waitForRecoveryOutcome()

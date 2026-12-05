@@ -235,6 +235,11 @@ actor SignalingClient {
 
     /// Whether the current socket's upgrade has completed. A recovery attempt that has not got
     /// this far when the recovery window ends is abandoned; one that has is left to finish.
+    /// See `SignalingClientProtocol.waitUntilCloseProcessed()`. An actor method runs only after the
+    /// step in progress, so its call is the wait; there is nothing else to do.
+    func waitUntilCloseProcessed() async {
+    }
+
     func isSocketOpen() async -> Bool {
         guard let response = webSocket?.response as? HTTPURLResponse else {
             return false

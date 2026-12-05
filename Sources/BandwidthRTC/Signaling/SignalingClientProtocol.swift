@@ -12,6 +12,10 @@ protocol SignalingClientProtocol: AnyObject, Sendable {
     func abandon() async
     /// Whether the current socket's upgrade has completed.
     func isSocketOpen() async -> Bool
+    /// Returns once the client has finished the step it is in. A closing socket fails the
+    /// requests waiting for a reply and reports the close in one step, so once this returns, a
+    /// close behind a request that just failed has been reported (and its loss decided).
+    func waitUntilCloseProcessed() async
     func onEvent(_ method: String, handler: @escaping @Sendable (Data) -> Void) async
     func removeEventHandler(_ method: String) async
     func setMediaPreferences(autoAccept: Bool) async throws -> SetMediaPreferencesResult
