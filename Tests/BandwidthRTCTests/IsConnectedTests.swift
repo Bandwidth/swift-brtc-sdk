@@ -92,6 +92,43 @@ final class IsConnectedTests: XCTestCase {
         XCTAssertFalse(h.sig.isRecoverSessionPending, "the waiting attempt was abandoned")
     }
 
+    /// disconnect() while connect() is still setting the session up, with connect() resuming
+    /// only after disconnect() has returned: connect() fails with `notConnected` and the session
+    /// is left down (`isConnected` false). The setup's last reply has arrived, but connect() has
+    /// not acted on it yet when the teardown runs. That moment is held here by letting
+    /// disconnect() tear down a different signaling client than the one connect() is waiting on.
+    func testConnectStillInSetupWhenDisconnectReturnsFailsAndLeavesTheSessionDown() async throws {
+        let h = RecoveryHarness()
+        h.sig.readyAfterSetup = nil
+        h.sig.holdAnswerSdp = true
+        let sut = h.sut
+        let authParams = h.authParams
+        let outcome = LockedBox<Result<Void, Error>?>(nil)
+        Task {
+            do {
+                try await sut.connect(authParams: authParams)
+                outcome.value = .success(())
+            } catch {
+                outcome.value = .failure(error)
+            }
+        }
+        await waitFor("connect() waiting for an answerSdp reply") { h.sig.isAnswerSdpPending }
+
+        sut.signaling = MockSignalingClient()
+        await sut.disconnect()
+        h.sig.holdAnswerSdp = false
+        h.sig.releaseAnswerSdp()
+
+        await waitFor("connect() settled", timeout: 5) { outcome.value != nil }
+        guard case .failure(let error)? = outcome.value else {
+            XCTFail("connect() did not fail after disconnect(): \(String(describing: outcome.value))")
+            return
+        }
+        XCTAssertEqual(error as? BandwidthRTCError, .notConnected)
+        XCTAssertFalse(sut.isConnected, "the session is left down")
+        XCTAssertEqual(sut.lifecycle.currentState, .idle)
+    }
+
     /// While a lost connection is recovered `isConnected` is false, also once the peers are
     /// rebuilt and the published streams are being offered again; it is true again when the
     /// recovery has completed.
