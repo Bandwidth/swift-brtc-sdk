@@ -36,18 +36,25 @@ final class ConcurrencyTests: XCTestCase {
         sig.connectDelayMs = 50
         let sut = makeSUT(signaling: sig)
 
-        let connectTask = Task {
-            try? await sut.connect(authParams: self.validAuthParams)
+        let authParams = validAuthParams
+        let connectReturned = LockedBox(false)
+        let disconnectReturned = LockedBox(false)
+        Task {
+            try? await sut.connect(authParams: authParams)
+            connectReturned.value = true
         }
 
         // Start disconnect slightly after
         try? await Task.sleep(nanoseconds: 20_000_000)
-        let disconnectTask = Task {
+        Task {
             await sut.disconnect()
+            disconnectReturned.value = true
         }
 
-        await connectTask.value
-        await disconnectTask.value
+        // Each call must return. The wait is bounded, so a call that never returns fails this
+        // test instead of holding up the whole test run.
+        await waitFor("connect() returned", timeout: 5) { connectReturned.value }
+        await waitFor("disconnect() returned", timeout: 5) { disconnectReturned.value }
 
         // After both complete, the client should be in a consistent state
         // (either connected or disconnected — no crash)
