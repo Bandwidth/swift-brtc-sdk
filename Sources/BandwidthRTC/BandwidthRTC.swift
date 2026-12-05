@@ -249,10 +249,13 @@ public final class BandwidthRTCClient: @unchecked Sendable {
 
     // MARK: - State
 
-    /// True while the session is established. False from a lost connection until the recovery
-    /// completes: it reads true again just before that recovery's `onStreamUnavailable` /
-    /// `onStreamRecovered` calls and `onReconnected`, so an action made inside them is sent.
-    private(set) public var isConnected = false
+    /// True while the session is established. False from the moment `disconnect()` is called, and
+    /// from a lost connection until the recovery completes: it reads true again just before that
+    /// recovery's `onStreamUnavailable` / `onStreamRecovered` calls and `onReconnected`, so an
+    /// action made inside them is sent. A read of the connection lifecycle's state.
+    public var isConnected: Bool {
+        return lifecycle.isConnected
+    }
     /// True while an outbound or inbound call is active.
     /// Guards against processing stale SDP offers after hangup.
     private(set) var hasActiveCall = false
@@ -410,7 +413,10 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// ends the session as it does for an established one (`onDisconnected` with
     /// `.nonRetryableClose`), and the call throws.
     public func connect(authParams: RtcAuthParams, options: RtcOptions? = nil) async throws {
-        guard !isConnected else { throw BandwidthRTCError.alreadyConnected }
+        // Refused while a session is up, and while disconnect() is still tearing one down
+        guard !isConnected, !lifecycle.isTearingDown else {
+            throw BandwidthRTCError.alreadyConnected
+        }
         // While a recovery is running, connect() starts nothing new: it settles with that outcome, returning once the session is back and
         // throwing if the session ends. The recovery, its window and its attempt count are left
         // as they are.
@@ -511,7 +517,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             await sig.disconnect()
             throw error
         }
-        guard lifecycle.connectSucceeded(markConnected: { self.isConnected = true }) else {
+        guard lifecycle.connectSucceeded() else {
             // Lost after the setup reply, once the setup had finished: the recovery settles it
             return .handedOver
         }
@@ -675,6 +681,8 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// short delay.
     public func disconnect() async {
         let was = lifecycle.requestLeave()
+        // The generation of the teardown below, for the reset at its end
+        let teardown = lifecycle.currentGeneration
         // A recovery waiting for gateway offers to be applied stops waiting (after requestLeave,
         // so a wait that starts from here on sees the leave and does not begin)
         gatewayOffers.releaseWaiters()
@@ -700,6 +708,9 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             return
         }
         await self.cleanupSession()
+        // The teardown has finished: a connect() from here on starts a new session. A connect()
+        // already moved on to a newer session is left as it is.
+        lifecycle.ended(generation: teardown)
         Logger.shared.info("Disconnected from BRTC")
     }
 
@@ -723,7 +734,6 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         // Before the peer connections close: the final read has to see them alive
         await endCallStatsTrace(reason: "session cleanup")
         await endInCallStatsTrace(reason: "session cleanup")
-        isConnected = false
         hasActiveCall = false
         heartbeatWatchdog.disarm()
         networkMonitor.stop()
@@ -955,7 +965,6 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             Logger.shared.debug("Connection loss during recovery (\(loss))")
         case .endSession:
             Logger.shared.error("Session ended by the gateway (\(loss))")
-            isConnected = false
             heartbeatWatchdog.disarm()
             let closeCode: Int?
             if case let .socketClosed(code, _) = loss {
@@ -977,7 +986,6 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             recoveryTask.set(task, generation: gen)
         case .startRecovery:
             Logger.shared.warn("Connection lost (\(loss)) - recovering the session")
-            isConnected = false
             heartbeatWatchdog.disarm()
             let gen = lifecycle.currentGeneration
             let task = Task { [weak self] in
@@ -1439,9 +1447,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         // A publish() whose answer was lost with the connection waits for this completion and
         // reads how the republish of its stream went
         lifecycle.recordRepublishOutcome(republishError)
-        let completed = lifecycle.recoveryComplete(recovery: recovery) {
-            self.isConnected = true
-        }
+        let completed = lifecycle.recoveryComplete(recovery: recovery)
         guard completed else {
             // Lost again during the republish: the attempts have started again on a new task,
             // with the same baseline and window. The streams stay as they are and nothing is

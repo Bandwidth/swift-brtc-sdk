@@ -37,7 +37,7 @@ final class ConnectionLifecycleTests: XCTestCase {
         let lifecycle = ConnectionLifecycle()
         lifecycle.beginConnect()
         XCTAssertNil(lifecycle.setupReplyReceived(), file: file, line: line)
-        XCTAssertTrue(lifecycle.connectSucceeded(markConnected: {}), file: file, line: line)
+        XCTAssertTrue(lifecycle.connectSucceeded(), file: file, line: line)
         return lifecycle
     }
 
@@ -204,30 +204,28 @@ final class ConnectionLifecycleTests: XCTestCase {
         await assertThrew(connect, .notConnected)
     }
 
-    func test_connectSucceeded_withNoHandOver_marksConnectedUnderTheLock() {
+    func test_connectSucceeded_withNoHandOver_isConnected() {
         let lifecycle = ConnectionLifecycle()
         lifecycle.beginConnect()
         _ = lifecycle.setupReplyReceived()
-        var marked = false
 
-        XCTAssertTrue(lifecycle.connectSucceeded(markConnected: { marked = true }))
+        XCTAssertTrue(lifecycle.connectSucceeded())
 
-        XCTAssertTrue(marked)
+        XCTAssertTrue(lifecycle.isConnected)
         assertState(lifecycle, .connected)
         XCTAssertTrue(lifecycle.isConnectedState)
         XCTAssertFalse(lifecycle.isSetupAnswered, "cleared once the session is up")
     }
 
-    func test_connectSucceeded_afterALossStartedARecovery_claimsTheHandOverAndMarksNothing() {
+    func test_connectSucceeded_afterALossStartedARecovery_claimsTheHandOverAndIsNotConnected() {
         let lifecycle = ConnectionLifecycle()
         lifecycle.beginConnect()
         _ = lifecycle.setupReplyReceived()
         XCTAssertEqual(lifecycle.decide(Self.nonTerminalLoss), .startRecovery)
-        var marked = false
 
-        XCTAssertFalse(lifecycle.connectSucceeded(markConnected: { marked = true }))
+        XCTAssertFalse(lifecycle.connectSucceeded())
 
-        XCTAssertFalse(marked)
+        XCTAssertFalse(lifecycle.isConnected)
         assertState(lifecycle, .recovering)
         XCTAssertFalse(lifecycle.claimConnectHandOver(), "already claimed by connectSucceeded")
     }
@@ -302,6 +300,7 @@ final class ConnectionLifecycleTests: XCTestCase {
         XCTAssertTrue(lifecycle.isRecovering)
         XCTAssertTrue(lifecycle.isRecoveryUnderWay)
         XCTAssertFalse(lifecycle.isConnectedState)
+        XCTAssertFalse(lifecycle.isConnected)
         XCTAssertTrue(lifecycle.holdsNewCallAnnouncements)
         XCTAssertEqual(lifecycle.currentRecovery, recovery &+ 1, "one recovery for both")
         XCTAssertEqual(lifecycle.currentGeneration, generation, "a recovery keeps the generation")
@@ -354,7 +353,7 @@ final class ConnectionLifecycleTests: XCTestCase {
 
         lifecycle.beginConnect()
         _ = lifecycle.setupReplyReceived()
-        XCTAssertTrue(lifecycle.connectSucceeded(markConnected: {}))
+        XCTAssertTrue(lifecycle.connectSucceeded())
         XCTAssertEqual(lifecycle.decide(Self.nonTerminalLoss), .startRecovery)
         XCTAssertEqual(lifecycle.nextAttempt(), 1)
     }
@@ -482,6 +481,7 @@ final class ConnectionLifecycleTests: XCTestCase {
 
         assertState(lifecycle, .republishing)
         XCTAssertTrue(lifecycle.isConnectedState)
+        XCTAssertFalse(lifecycle.isConnected, "not until the recovery completes")
         XCTAssertFalse(lifecycle.isRecovering)
         XCTAssertTrue(lifecycle.isRecoveryUnderWay, "republishing until the recovery completes")
         XCTAssertTrue(lifecycle.holdsNewCallAnnouncements)
@@ -509,7 +509,7 @@ final class ConnectionLifecycleTests: XCTestCase {
         XCTAssertFalse(lifecycle.claimReconnecting(), "onReconnecting is not delivered again")
         let later = RecoveryBaseline(streams: ["b"], trackIds: [:], deadline: Date(timeIntervalSinceReferenceDate: 900))
         XCTAssertEqual(lifecycle.recoveryBaseline(ifNone: later).deadline, first.deadline, "same baseline and window")
-        XCTAssertFalse(lifecycle.recoveryComplete(recovery: recovery, markConnected: {}), "the older recovery no longer completes")
+        XCTAssertFalse(lifecycle.recoveryComplete(recovery: recovery), "the older recovery no longer completes")
     }
 
     func test_republishing_aReservedCloseEndsTheSession() {
@@ -530,18 +530,17 @@ final class ConnectionLifecycleTests: XCTestCase {
 
     // MARK: - Completion
 
-    func test_recoveryComplete_marksConnectedReleasesConnectAndHoldsAnnouncementsUntilOnReconnectedReturns() async {
+    func test_recoveryComplete_isConnectedReleasesConnectAndHoldsAnnouncementsUntilOnReconnectedReturns() async {
         let lifecycle = republishingLifecycle()
         let recovery = lifecycle.currentRecovery
         let connect = start {
             try await lifecycle.waitForRecoveryOutcome()
         }
         await assertStillWaiting(connect)
-        var marked = false
 
-        XCTAssertTrue(lifecycle.recoveryComplete(recovery: recovery, markConnected: { marked = true }))
+        XCTAssertTrue(lifecycle.recoveryComplete(recovery: recovery))
 
-        XCTAssertTrue(marked)
+        XCTAssertTrue(lifecycle.isConnected)
         await assertReturned(connect)
         assertState(lifecycle, .connected)
         XCTAssertFalse(lifecycle.isRecoveryUnderWay)
@@ -554,13 +553,12 @@ final class ConnectionLifecycleTests: XCTestCase {
 
     func test_recoveryComplete_refusedWhileRecoveringOrForAnOlderRecovery() {
         let recovering = recoveringLifecycle()
-        var marked = false
-        XCTAssertFalse(recovering.recoveryComplete(recovery: recovering.currentRecovery, markConnected: { marked = true }))
-        XCTAssertFalse(marked)
+        XCTAssertFalse(recovering.recoveryComplete(recovery: recovering.currentRecovery))
+        XCTAssertFalse(recovering.isConnected)
 
         let lifecycle = republishingLifecycle()
-        XCTAssertFalse(lifecycle.recoveryComplete(recovery: lifecycle.currentRecovery &- 1, markConnected: { marked = true }))
-        XCTAssertFalse(marked)
+        XCTAssertFalse(lifecycle.recoveryComplete(recovery: lifecycle.currentRecovery &- 1))
+        XCTAssertFalse(lifecycle.isConnected)
         XCTAssertTrue(lifecycle.isRecoveryUnderWay)
     }
 
@@ -582,7 +580,7 @@ final class ConnectionLifecycleTests: XCTestCase {
 
     func test_claimReconnecting_whileOnReconnectedIsInFlight_isOwedToTheTaskDeliveringIt() {
         let lifecycle = republishingLifecycle()
-        XCTAssertTrue(lifecycle.recoveryComplete(recovery: lifecycle.currentRecovery, markConnected: {}))
+        XCTAssertTrue(lifecycle.recoveryComplete(recovery: lifecycle.currentRecovery))
         XCTAssertEqual(lifecycle.decide(Self.nonTerminalLoss), .startRecovery)
 
         XCTAssertFalse(lifecycle.claimReconnecting(), "owed, not delivered now")
@@ -616,6 +614,7 @@ final class ConnectionLifecycleTests: XCTestCase {
             XCTAssertEqual(lifecycle.requestLeave(), was)
 
             assertState(lifecycle, .idle)
+            XCTAssertFalse(lifecycle.isConnected, "from the moment disconnect() is called")
             XCTAssertNotEqual(lifecycle.currentGeneration, generation)
             XCTAssertTrue(lifecycle.isLeaveRequested)
             XCTAssertTrue(lifecycle.hasLeft(session: session))
@@ -729,7 +728,7 @@ final class ConnectionLifecycleTests: XCTestCase {
         let old = lifecycle.currentGeneration
         lifecycle.beginConnect()
         _ = lifecycle.setupReplyReceived()
-        XCTAssertTrue(lifecycle.connectSucceeded(markConnected: {}))
+        XCTAssertTrue(lifecycle.connectSucceeded())
 
         lifecycle.ended(generation: old)
         assertState(lifecycle, .connected)
@@ -799,7 +798,7 @@ final class ConnectionLifecycleTests: XCTestCase {
 
         lifecycle.beginConnect()
         _ = lifecycle.setupReplyReceived()
-        XCTAssertTrue(lifecycle.connectSucceeded(markConnected: {}))
+        XCTAssertTrue(lifecycle.connectSucceeded())
         let firstReady = start {
             try await lifecycle.waitForFirstReady()
         }
@@ -828,7 +827,7 @@ final class ConnectionLifecycleTests: XCTestCase {
         }
         await assertStillWaiting(connect)
 
-        XCTAssertTrue(lifecycle.recoveryComplete(recovery: lifecycle.currentRecovery, markConnected: {}))
+        XCTAssertTrue(lifecycle.recoveryComplete(recovery: lifecycle.currentRecovery))
 
         await assertReturned(connect)
     }
@@ -893,7 +892,7 @@ final class ConnectionLifecycleTests: XCTestCase {
         _ = lifecycle.nextAttempt()
         lifecycle.beginRebuild()
         XCTAssertEqual(lifecycle.settleRebuild(), .back)
-        XCTAssertTrue(lifecycle.recoveryComplete(recovery: lifecycle.currentRecovery, markConnected: {}))
+        XCTAssertTrue(lifecycle.recoveryComplete(recovery: lifecycle.currentRecovery))
 
         await assertReturned(connect)
     }
@@ -912,7 +911,7 @@ final class ConnectionLifecycleTests: XCTestCase {
             try await republishing.waitForFirstReady()
         }
         await assertStillWaiting(duringRepublish)
-        XCTAssertTrue(republishing.recoveryComplete(recovery: republishing.currentRecovery, markConnected: {}))
+        XCTAssertTrue(republishing.recoveryComplete(recovery: republishing.currentRecovery))
         await assertReturned(duringRepublish)
     }
 

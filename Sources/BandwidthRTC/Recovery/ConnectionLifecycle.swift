@@ -93,7 +93,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
         case recovering
         /// A recovery attempt has brought the session back and rebuilt the peers; the published
         /// streams are being offered again, and the recovery completes next
-        /// (`recoveryComplete(recovery:markConnected:)`). The session is established, as in
+        /// (`recoveryComplete(recovery:)`). The session is established, as in
         /// `connected`, but the recovery is still under way: application actions fail at once and
         /// a connect() waits for its outcome. A loss here continues the same recovery.
         case republishing
@@ -268,6 +268,16 @@ final class ConnectionLifecycle: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return leaveRequested
+    }
+
+    /// The application's disconnect() is still tearing the session down: it has been called
+    /// outside a recovery and has not reset the lifecycle yet (`ended(generation:)` at its end).
+    /// False during a recovery the application has left: the leave is owed to the attempts that
+    /// go on, and a connect() starts a new session.
+    var isTearingDown: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return leaveRequested && state != .recovering
     }
 
     /// `recoverSession` answered `recovered: true` and the attempt is rebuilding the peers.
@@ -469,12 +479,11 @@ final class ConnectionLifecycle: @unchecked Sendable {
         return endedForGoodSessionSerial == session
     }
 
-    /// connect() has set the session up: true, after `markConnected` has run under the lock.
-    /// False when a loss after the setup reply has started a recovery meanwhile: connect() has
-    /// then claimed the hand-over and settles with that recovery
-    /// (`waitForRecoveryOutcome(releasingConnect: true)`). `markConnected` must not call back into
-    /// the lifecycle.
-    func connectSucceeded(markConnected: () -> Void) -> Bool {
+    /// connect() has set the session up: true, and the session is connected from here. False
+    /// when a loss after the setup reply has started a recovery meanwhile: connect() has then
+    /// claimed the hand-over and settles with that recovery
+    /// (`waitForRecoveryOutcome(releasingConnect: true)`).
+    func connectSucceeded() -> Bool {
         lock.lock()
         defer { lock.unlock() }
         if connectSetup.handOver == .pending {
@@ -483,7 +492,6 @@ final class ConnectionLifecycle: @unchecked Sendable {
         }
         stage = .connected
         connectSetup.endSetup()
-        markConnected()
         return true
     }
 
@@ -765,17 +773,14 @@ final class ConnectionLifecycle: @unchecked Sendable {
     /// (a waiting connect() then waits for those), or a newer recovery has. On completion a
     /// connect() made during the recovery returns now (nothing else waits for a recovery), the
     /// baseline is dropped, and `onReconnected` is in flight until `reconnectedDelivered()`.
-    /// `markConnected` runs first, under the lock: a loss decided after it (which marks the client
-    /// not connected) cannot be overwritten by it, and a released connect() finds the client
-    /// connected. It must not call back into the lifecycle.
-    func recoveryComplete(recovery: Int, markConnected: () -> Void) -> Bool {
+    /// The session is connected from here, before a released connect() returns.
+    func recoveryComplete(recovery: Int) -> Bool {
         lock.lock()
         guard state == .republishing || state == .connected, recoverySerial == recovery else {
             lock.unlock()
             return false
         }
         stage = .connected
-        markConnected()
         let pending = waiters
         waiters.removeAll()
         baseline = nil
@@ -798,7 +803,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
         case lost(ConnectionLoss)
         /// The session is established again: a loss from here on starts the attempts again on a
         /// new task, and a disconnect() takes the ordinary path (a waiting connect() is released by
-        /// `recoveryComplete(recovery:markConnected:)` once publishing is restored).
+        /// `recoveryComplete(recovery:)` once publishing is restored).
         case back
     }
 
@@ -886,6 +891,14 @@ final class ConnectionLifecycle: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return state == .recovering || onReconnectingDelivered || reconnectedInFlight
+    }
+
+    /// The client's `isConnected`: the session is established and no recovery is under way. False
+    /// from the moment the application calls disconnect() (`requestLeave()`).
+    var isConnected: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return state == .connected
     }
 
     /// Whether the session is established: connected, or republishing after a recovery. False
