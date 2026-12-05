@@ -1168,9 +1168,6 @@ public final class BandwidthRTCClient: @unchecked Sendable {
                 await sig.abandon()
                 return .cannotRecover
             }
-            if lifecycle.isLeaveRequested {
-                return .leaveOwed
-            }
             publishOffer = result.publishSdpOffer
             subscribeOffer = result.subscribeSdpOffer
             lifecycle.beginRebuild()
@@ -1464,7 +1461,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             return
         }
         DispatchQueue.main.async { [weak self] in
-            guard let self, !self.lifecycle.hasLeft(session: session), !self.lifecycle.hasEndedForGood(session: session) else {
+            guard let self, !self.lifecycle.hasEndedForGood(session: session) else {
                 return
             }
             self.onReconnecting?()
@@ -1475,10 +1472,8 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// recovery that started while the completion was being reported. Called on the main queue,
     /// from the completion batch.
     private func reportReconnected(session: Int) {
-        if !lifecycle.hasLeft(session: session) {
-            onReconnected?()
-        }
-        if lifecycle.reconnectedDelivered(), !lifecycle.hasLeft(session: session) {
+        onReconnected?()
+        if lifecycle.reconnectedDelivered() {
             onReconnecting?()
         }
     }
