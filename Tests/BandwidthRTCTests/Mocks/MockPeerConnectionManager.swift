@@ -340,7 +340,8 @@ final class MockPeerConnectionManager: @unchecked Sendable, PeerConnectionManage
     func handleSubscribeSdpOffer(
         sdpOffer: String,
         sdpRevision: Int?,
-        metadata: [String: TrackMetadata]?
+        metadata: [String: TrackMetadata]?,
+        streamMetadata: [String: TrackMetadata]?
     ) async throws -> String {
         handleSubscribeSdpOfferCallCount += 1
         handleSubscribeSdpOfferGetCallStatsCallCountArgs.append(getCallStatsCallCount)
