@@ -207,9 +207,9 @@ final class RecoveryConnectWriteFailureTests: XCTestCase {
         XCTAssertFalse(sut.isConnected)
     }
 
-    /// Before the setup reply nothing changes: the setup's own write fails, connect() throws, and
-    /// nothing follows (no recovery, no callback).
-    func test_R14a_failedSetupWriteFailsConnectWithNoRecoveryAndNoCallback() async throws {
+    /// Before the setup reply: the setup's own write fails, connect() throws, there is no
+    /// recovery, and the failed connect() is reported once (R-139 (g)).
+    func test_R14a_failedSetupWriteFailsConnectWithNoRecoveryAndOneReport() async throws {
         let socket = SetupThenFailingWriteSocket(failSetupWrite: true)
         let (sut, recoverValues, reconnecting, errors) = makeClient(first: socket)
 
@@ -225,7 +225,9 @@ final class RecoveryConnectWriteFailureTests: XCTestCase {
         XCTAssertEqual((error as? URLError)?.code, Self.writeError.code, "the write's own error, as before")
         XCTAssertEqual(recoverValues.value, [], "no recovery connect")
         XCTAssertEqual(reconnecting.value, 0)
-        XCTAssertEqual(errors.value, [])
+        await waitFor("the failed connect() reported") { !errors.value.isEmpty }
+        XCTAssertEqual(errors.value.count, 1)
+        XCTAssertEqual(errors.value.first?.code, .connectFailed)
         XCTAssertFalse(sut.isConnected)
     }
 }

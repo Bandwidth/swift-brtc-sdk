@@ -77,6 +77,8 @@ public enum BandwidthRTCErrorCode: String, Sendable {
     /// The session came back but previously published streams could not be restored. The
     /// session is still up.
     case republishFailed = "REPUBLISH_FAILED"
+    /// `connect()` could not set the session up. The session was not established.
+    case connectFailed = "CONNECT_FAILED"
 }
 
 extension BandwidthRTCError {

@@ -510,11 +510,13 @@ final class RecoveryIdentityTests: XCTestCase {
         XCTAssertTrue(BandwidthRTCError.reconnectFailed("x").terminal)
         XCTAssertTrue(BandwidthRTCError.nonRetryableClose(4401).terminal)
         XCTAssertTrue(BandwidthRTCError.nonRetryableClose(4409).terminal)
+        XCTAssertTrue(BandwidthRTCError.connectionFailed("x").terminal, "connect() could not set the session up")
         XCTAssertFalse(BandwidthRTCError.publishFailed("x").terminal)
 
         XCTAssertEqual(BandwidthRTCError.reconnectFailed("x").code, .connectionLost)
         XCTAssertEqual(BandwidthRTCError.nonRetryableClose(4401).code, .connectionClosed)
         XCTAssertEqual(BandwidthRTCError.publishFailed("x").code, .republishFailed)
+        XCTAssertEqual(BandwidthRTCError.connectionFailed("x").code, .connectFailed)
         XCTAssertEqual(BandwidthRTCErrorCode.connectionLost.rawValue, "CONNECTION_LOST")
         XCTAssertEqual(BandwidthRTCErrorCode.connectionClosed.rawValue, "CONNECTION_CLOSED")
         XCTAssertEqual(BandwidthRTCErrorCode.republishFailed.rawValue, "REPUBLISH_FAILED")

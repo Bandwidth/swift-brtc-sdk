@@ -226,9 +226,9 @@ final class RecoveryConnectWindowTests: XCTestCase {
     // MARK: - R-14 (a): a close before the setup reply fails connect()
 
     /// The socket closes before the setup reply has reached the SDK: `connect()` throws, and
-    /// nothing follows. No recovery connect, no `onReconnecting`, no `onReady`, nothing to the
-    /// error callback.
-    func test_R14a_closeBeforeTheSetupReplyFailsConnectWithNoRecoveryAndNoCallback() async throws {
+    /// nothing else follows but the one report of the failed connect() (R-139 (g)). No recovery
+    /// connect, no `onReconnecting`, no `onReady`.
+    func test_R14a_closeBeforeTheSetupReplyFailsConnectWithNoRecoveryAndOneReport() async throws {
         let h = RecoveryHarness()
         h.recordReconnectCallbacks()
         // The socket closes while setMediaPreferences waits for its reply, which therefore fails
@@ -245,7 +245,8 @@ final class RecoveryConnectWindowTests: XCTestCase {
         let outcome = startConnect(h)
         await waitFor("connect() settled") { outcome.value != nil }
         h.clock.advance(by: 1000)
-        let more = await eventually(timeout: 0.3) { h.connectAttempts.count > 1 || !h.appCallbacks(since: 0).isEmpty }
+        await waitFor("the failed connect() reported") { !h.events.errors.isEmpty }
+        let more = await eventually(timeout: 0.3) { h.connectAttempts.count > 1 || h.appCallbacks(since: 0) != ["error"] }
 
         switch outcome.value {
         case .success?:
@@ -257,7 +258,8 @@ final class RecoveryConnectWindowTests: XCTestCase {
         }
         XCTAssertFalse(more, "nothing follows")
         XCTAssertEqual(h.connectAttempts, [nil], "no recovery connect")
-        XCTAssertEqual(h.appCallbacks(since: 0), [], "no callback of any kind")
+        XCTAssertEqual(h.appCallbacks(since: 0), ["error"], "the one report of the failed connect(), nothing else")
+        XCTAssertEqual(h.events.errors.first?.code, .connectFailed)
         XCTAssertEqual(h.state, .idle)
         XCTAssertFalse(h.sut.isConnected)
     }

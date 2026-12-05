@@ -300,7 +300,10 @@ final class RecoveryTriggerTests: XCTestCase {
         XCTAssertEqual(h.connectAttempts, [nil])
         XCTAssertEqual(h.state, .idle)
         XCTAssertFalse(h.sut.isConnected)
-        XCTAssertEqual(h.events.errors, [])
+        // The failed connect() is reported once (R-139 (g))
+        await waitFor("the failed connect() reported") { !h.events.errors.isEmpty }
+        XCTAssertEqual(h.events.errors.count, 1)
+        XCTAssertEqual(h.events.errors.first?.code, .connectFailed)
         XCTAssertEqual(h.clock.sleeperCount, 0)
     }
 
