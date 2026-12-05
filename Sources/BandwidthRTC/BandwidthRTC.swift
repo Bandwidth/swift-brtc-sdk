@@ -1824,7 +1824,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             }
             mediaStream = answered
         case .answerLost(let kept):
-            mediaStream = try await waitForTheRepublish(of: kept, signalingClient: signalingClient)
+            mediaStream = try await waitForTheRepublish(of: kept, signalingClient: signalingClient, session: session)
         }
 
         var mediaTypes: [MediaType] = []
@@ -1940,14 +1940,19 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// `publishFailed` when the recovery's republish failed.
     private func waitForTheRepublish(
         of stream: RTCMediaStream,
-        signalingClient: any SignalingClientProtocol
+        signalingClient: any SignalingClientProtocol,
+        session: Int
     ) async throws -> RTCMediaStream {
         // The loss behind the failed request has been decided
         await signalingClient.waitUntilCloseProcessed()
         var outcome: Error?
         do {
             try await lifecycle.waitForRecoveryOutcome()
-            if let republishError = lifecycle.republishErrorOfLastCompletion {
+            if let ended = lifecycle.terminalError(ofSession: session) {
+                // The session ended for good with no recovery (a reserved close while connected):
+                // the terminal error, as onDisconnected gets it
+                outcome = ended
+            } else if let republishError = lifecycle.republishErrorOfLastCompletion {
                 outcome = BandwidthRTCError.publishFailed(republishError.localizedDescription)
             } else if !isConnected || !(peerConnectionManager?.publishedStreamIds().contains(stream.streamId) ?? false) {
                 outcome = BandwidthRTCError.notConnected

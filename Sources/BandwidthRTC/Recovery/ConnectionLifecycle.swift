@@ -176,6 +176,9 @@ final class ConnectionLifecycle: @unchecked Sendable {
     /// The session that last ended for good (see `beginEnding`). A recovery callback of that
     /// session still waiting on the main queue is not delivered.
     private var endedForGoodSessionSerial: Int?
+    /// The terminal error the session of `endedForGoodSessionSerial` ended with, the one
+    /// onDisconnected gets. A call still in flight in that session fails with it.
+    private var endedForGoodError: BandwidthRTCError?
     /// No connect() may wait for this session any more: it cannot come back and is being torn
     /// down (its streams are being reported ended), so nothing would release a waiting call. Set
     /// only by `beginEnding`, under the lock and for the current generation, while the state is
@@ -473,6 +476,31 @@ final class ConnectionLifecycle: @unchecked Sendable {
 
     /// Whether `session` has ended for good: its terminal end has begun. A queued
     /// `onReconnecting` of that session is then not delivered.
+    /// The terminal error the session `session` ended with, or nil while it has not ended for
+    /// good. A call that was in flight in that session fails with it.
+    func terminalError(ofSession session: Int) -> BandwidthRTCError? {
+        lock.lock()
+        defer {
+            lock.unlock()
+        }
+        return endedForGoodSessionSerial == session ? endedForGoodError : nil
+    }
+
+    /// The current session has ended for good with `error`; the caller holds `lock`.
+    private func recordEndedForGoodHoldingLock(_ error: BandwidthRTCError) {
+        endedForGoodSessionSerial = sessionSerial
+        endedForGoodError = error
+    }
+
+    /// The terminal error of a loss that ends the session (a reserved close), as onDisconnected
+    /// gets it.
+    private static func terminalError(of loss: ConnectionLoss) -> BandwidthRTCError {
+        if case let .socketClosed(closeCode, _) = loss {
+            return .nonRetryableClose(closeCode)
+        }
+        return .nonRetryableClose(nil)
+    }
+
     func hasEndedForGood(session: Int) -> Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -657,7 +685,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
             return
         }
         sessionEndingForGood = true
-        endedForGoodSessionSerial = sessionSerial
+        recordEndedForGoodHoldingLock(error)
         var pending = waiters
         waiters.removeAll()
         if let readyWaiter = takeReadyWaiterHoldingLock() {
@@ -715,6 +743,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
                 generation &+= 1
                 connectSetup.handOver = .pending
                 connectSetup.handOverEndsSession = true
+                recordEndedForGoodHoldingLock(Self.terminalError(of: loss))
                 return .endSession
             }
             // The session exists from the setup reply on: the loss starts a recovery, and
@@ -730,11 +759,13 @@ final class ConnectionLifecycle: @unchecked Sendable {
             // (`recoveryBaseline`) and onReconnecting is not delivered again (`claimReconnecting`)
             if loss.isTerminal {
                 // No session from here on: a second loss before the teardown finishes is ignored.
-                // A connect() still waiting for the first ready fails with the terminal error as
-                // the end begins (`beginEnding`).
+                // A call still in flight in this session (a connect() waiting for the first ready,
+                // a kept publish()) fails with the terminal error onDisconnected gets.
+                let ending = Self.terminalError(of: loss)
                 stage = .idle
                 generation &+= 1
-                moveReadyWaiterToRecoveryOutcomeHoldingLock()?.resume(throwing: BandwidthRTCError.notConnected)
+                recordEndedForGoodHoldingLock(ending)
+                moveReadyWaiterToRecoveryOutcomeHoldingLock()?.resume(throwing: ending)
                 return .endSession
             }
             stage = .recovering(.attempting)
@@ -944,10 +975,12 @@ final class ConnectionLifecycle: @unchecked Sendable {
                 release = connectSetup.handOverWaiter
                 connectSetup.handOverWaiter = nil
                 if connectSetup.handOverEndsSession {
-                    // A reserved close ended the session: there is no recovery to wait for
+                    // A reserved close ended the session: there is no recovery to wait for, and
+                    // connect() fails with the terminal error onDisconnected gets
+                    let ending = endedForGoodSessionSerial == sessionSerial ? endedForGoodError : nil
                     lock.unlock()
                     release?.resume()
-                    continuation.resume(throwing: BandwidthRTCError.notConnected)
+                    continuation.resume(throwing: ending ?? BandwidthRTCError.notConnected)
                     return
                 }
             }
@@ -1017,6 +1050,9 @@ final class ConnectionLifecycle: @unchecked Sendable {
         connectSetup.handOverWaiter?.resume()
         connectSetup = ConnectSetup()
         leaveSentDuringRebuild = false
+        // A republish error belongs to the recovery that completed with it: a later call does not
+        // read it
+        lastRepublishError = nil
         baseline = nil
         onReconnectingDelivered = false
         reconnectedInFlight = false
