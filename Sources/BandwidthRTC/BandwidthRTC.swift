@@ -1464,7 +1464,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             return
         }
         DispatchQueue.main.async { [weak self] in
-            guard let self, !self.lifecycle.hasLeft(session: session), !self.lifecycle.hasEndedForGood(session: session) else {
+            guard let self, !self.lifecycle.hasEndedForGood(session: session) else {
                 return
             }
             self.onReconnecting?()
@@ -1475,10 +1475,8 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// recovery that started while the completion was being reported. Called on the main queue,
     /// from the completion batch.
     private func reportReconnected(session: Int) {
-        if !lifecycle.hasLeft(session: session) {
-            onReconnected?()
-        }
-        if lifecycle.reconnectedDelivered(), !lifecycle.hasLeft(session: session) {
+        onReconnected?()
+        if lifecycle.reconnectedDelivered() {
             onReconnecting?()
         }
     }
@@ -1956,7 +1954,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             // The session ended for good: the terminal error, as onDisconnected gets it
             outcome = ended
         } catch {
-            outcome = BandwidthRTCError.notConnected
+            outcome = nil
         }
         guard let outcome else {
             Logger.shared.info("publish: the recovery offered the stream again")
@@ -2120,7 +2118,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         // During a recovery: not connected, so this fails at once and is never sent
         let (sig, connection) = try await signalingForApplicationAction()
         Logger.shared.info("hangupConnection called (endpoint=\(endpoint), type=\(type))")
-        let result = try await sig.hangupConnection(endpoint: endpoint, type: type, on: connection)
+        let result = try await sig.hangupConnection(endpoint: endpoint, type: type, on: await sig.currentConnectionNumber())
         Logger.shared.info("hangupConnection succeeded (result=\(result.result ?? "nil")) — clearing active call")
         hasActiveCall = false
         return result
