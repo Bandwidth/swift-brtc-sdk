@@ -37,7 +37,7 @@ final class ConnectionLifecycleTests: XCTestCase {
         let lifecycle = ConnectionLifecycle()
         lifecycle.beginConnect()
         XCTAssertNil(lifecycle.setupReplyReceived(), file: file, line: line)
-        XCTAssertTrue(lifecycle.connectSucceeded(), file: file, line: line)
+        XCTAssertEqual(lifecycle.connectSucceeded(), .connected, file: file, line: line)
         return lifecycle
     }
 
@@ -209,7 +209,7 @@ final class ConnectionLifecycleTests: XCTestCase {
         lifecycle.beginConnect()
         _ = lifecycle.setupReplyReceived()
 
-        XCTAssertTrue(lifecycle.connectSucceeded())
+        XCTAssertEqual(lifecycle.connectSucceeded(), .connected)
 
         XCTAssertTrue(lifecycle.isConnected)
         assertState(lifecycle, .connected)
@@ -223,11 +223,33 @@ final class ConnectionLifecycleTests: XCTestCase {
         _ = lifecycle.setupReplyReceived()
         XCTAssertEqual(lifecycle.decide(Self.nonTerminalLoss), .startRecovery)
 
-        XCTAssertFalse(lifecycle.connectSucceeded())
+        XCTAssertEqual(lifecycle.connectSucceeded(), .handedOver)
 
         XCTAssertFalse(lifecycle.isConnected)
         assertState(lifecycle, .recovering)
         XCTAssertFalse(lifecycle.claimConnectHandOver(), "already claimed by connectSucceeded")
+    }
+
+    /// disconnect() during connect()'s setup, before or after its teardown has reset the
+    /// lifecycle: the setup's end finds the session left, and nothing is connected.
+    func test_connectSucceeded_afterDisconnectWasCalledDuringTheSetup_isLeft() {
+        for teardownFinished in [false, true] {
+            let lifecycle = ConnectionLifecycle()
+            lifecycle.beginConnect()
+            _ = lifecycle.setupReplyReceived()
+            let generation = lifecycle.currentGeneration
+            lifecycle.requestLeave()
+            if teardownFinished {
+                lifecycle.ended(generation: lifecycle.currentGeneration)
+            }
+            XCTAssertNotEqual(lifecycle.currentGeneration, generation)
+
+            XCTAssertEqual(lifecycle.connectSucceeded(), .left, "teardown finished: \(teardownFinished)")
+
+            assertState(lifecycle, .idle)
+            XCTAssertFalse(lifecycle.isConnected)
+            XCTAssertFalse(lifecycle.isSetupAnswered)
+        }
     }
 
     func test_connectFailed_returnsToIdle() {
@@ -353,7 +375,7 @@ final class ConnectionLifecycleTests: XCTestCase {
 
         lifecycle.beginConnect()
         _ = lifecycle.setupReplyReceived()
-        XCTAssertTrue(lifecycle.connectSucceeded())
+        XCTAssertEqual(lifecycle.connectSucceeded(), .connected)
         XCTAssertEqual(lifecycle.decide(Self.nonTerminalLoss), .startRecovery)
         XCTAssertEqual(lifecycle.nextAttempt(), 1)
     }
@@ -728,7 +750,7 @@ final class ConnectionLifecycleTests: XCTestCase {
         let old = lifecycle.currentGeneration
         lifecycle.beginConnect()
         _ = lifecycle.setupReplyReceived()
-        XCTAssertTrue(lifecycle.connectSucceeded())
+        XCTAssertEqual(lifecycle.connectSucceeded(), .connected)
 
         lifecycle.ended(generation: old)
         assertState(lifecycle, .connected)
@@ -798,7 +820,7 @@ final class ConnectionLifecycleTests: XCTestCase {
 
         lifecycle.beginConnect()
         _ = lifecycle.setupReplyReceived()
-        XCTAssertTrue(lifecycle.connectSucceeded())
+        XCTAssertEqual(lifecycle.connectSucceeded(), .connected)
         let firstReady = start {
             try await lifecycle.waitForFirstReady()
         }

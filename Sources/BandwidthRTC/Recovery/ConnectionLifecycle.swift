@@ -479,20 +479,36 @@ final class ConnectionLifecycle: @unchecked Sendable {
         return endedForGoodSessionSerial == session
     }
 
-    /// connect() has set the session up: true, and the session is connected from here. False
-    /// when a loss after the setup reply has started a recovery meanwhile: connect() has then
-    /// claimed the hand-over and settles with that recovery
-    /// (`waitForRecoveryOutcome(releasingConnect: true)`).
-    func connectSucceeded() -> Bool {
+    /// How connect()'s setup ends once its last reply has arrived (`connectSucceeded()`).
+    enum ConnectSetupEnd: Equatable {
+        /// The session is connected from here.
+        case connected
+        /// A loss after the setup reply has started a recovery meanwhile: connect() has claimed
+        /// the hand-over and settles with that recovery
+        /// (`waitForRecoveryOutcome(releasingConnect: true)`).
+        case handedOver
+        /// The application called disconnect() during the setup: the session is not connected
+        /// (the state stays as disconnect() left it), and connect() fails with `notConnected`.
+        case left
+    }
+
+    /// connect() has finished its setup: decides, under the lock, whether the session is
+    /// connected, handed over to a recovery a loss started meanwhile, or left by a disconnect()
+    /// made meanwhile (also when that disconnect() has already returned).
+    func connectSucceeded() -> ConnectSetupEnd {
         lock.lock()
         defer { lock.unlock() }
+        if leftSessionSerial == sessionSerial {
+            connectSetup.endSetup()
+            return .left
+        }
         if connectSetup.handOver == .pending {
             connectSetup.handOver = .claimed
-            return false
+            return .handedOver
         }
         stage = .connected
         connectSetup.endSetup()
-        return true
+        return .connected
     }
 
     func connectFailed() {
@@ -917,7 +933,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
     /// during a recovery.
     ///
     /// `releasingConnect`: the connect() whose setup a loss interrupted, after
-    /// `claimConnectHandOver()` (or a false `connectSucceeded`). The recovery waiting for it goes
+    /// `claimConnectHandOver()` (or `connectSucceeded()` answering `.handedOver`). The recovery waiting for it goes
     /// on only once this connect() is registered here, so it cannot complete or end unseen.
     func waitForRecoveryOutcome(releasingConnect: Bool = false) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in

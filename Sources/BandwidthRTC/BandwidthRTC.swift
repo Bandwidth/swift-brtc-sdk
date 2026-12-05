@@ -457,6 +457,12 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             lifecycle.connectFailed()
             throw error
         }
+        if outcome == .left {
+            // disconnect() was called while this call set the session up; its teardown has run
+            // or is running, and the session stays down
+            Logger.shared.info("connect() set the session up after disconnect() was called - not connected")
+            throw BandwidthRTCError.notConnected
+        }
         if outcome == .handedOver {
             // The connection was lost after the setup reply, and the loss started a recovery (or,
             // for a reserved close, the end of the session). This call has stopped using the
@@ -485,6 +491,9 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         /// The connection was lost after the setup reply and a recovery has started: connect()
         /// settles with that recovery's outcome.
         case handedOver
+        /// The application called disconnect() during the setup: connect() fails with
+        /// `notConnected` and the session stays down.
+        case left
     }
 
     /// Open the websocket, (re)build the peer connections, and complete the initial SDP handshake.
@@ -517,11 +526,15 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             await sig.disconnect()
             throw error
         }
-        guard lifecycle.connectSucceeded() else {
+        switch lifecycle.connectSucceeded() {
+        case .connected:
+            return .connected
+        case .handedOver:
             // Lost after the setup reply, once the setup had finished: the recovery settles it
             return .handedOver
+        case .left:
+            return .left
         }
-        return .connected
     }
 
     /// The injected signaling client, or a new one carrying this instance's `uniqueId`.
