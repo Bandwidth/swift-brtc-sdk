@@ -99,6 +99,40 @@ final class ConnectionLifecycle: @unchecked Sendable {
         case republishing
     }
 
+    /// The step of a recovery under way.
+    enum RecoveryStep: Equatable {
+        /// Connecting and asking the gateway to recover the session, or pausing between attempts.
+        case attempting
+        /// `recoverSession` answered `recovered: true` and the attempt is rebuilding the peers:
+        /// the session is resumed on that socket, so a disconnect() sends the leave at once
+        /// (`claimLeaveDuringRebuild()`).
+        case rebuilding
+    }
+
+    /// `State`, with the step of a recovery under way.
+    private enum Stage: Equatable {
+        case idle
+        case connecting
+        case connected
+        case recovering(RecoveryStep)
+        case republishing
+
+        var state: State {
+            switch self {
+            case .idle:
+                return .idle
+            case .connecting:
+                return .connecting
+            case .connected:
+                return .connected
+            case .recovering:
+                return .recovering
+            case .republishing:
+                return .republishing
+            }
+        }
+    }
+
     enum Decision: Equatable {
         /// Nothing to do: no session, or the application asked to leave.
         case ignore
@@ -112,7 +146,13 @@ final class ConnectionLifecycle: @unchecked Sendable {
     }
 
     private let lock = NSLock()
-    private var state: State = .idle
+    /// Where the session is, with the step of a recovery under way. `state` is the same without
+    /// the step.
+    private var stage: Stage = .idle
+    /// The state the session is in (`stage` without a recovery's step). The caller holds `lock`.
+    private var state: State {
+        return stage.state
+    }
     /// Bumped whenever a running recovery must stop (a new connect(), disconnect()); a loop that
     /// sees a different value exits without touching the session.
     private var generation = 0
@@ -156,11 +196,10 @@ final class ConnectionLifecycle: @unchecked Sendable {
     /// What the republish of the recovery that completed last failed with; nil when it offered
     /// every published stream again (`recordRepublishOutcome`).
     private var lastRepublishError: Error?
-    /// True while a recovery attempt rebuilds the peers after `recoverSession` answered
-    /// `recovered: true`: the session is resumed on that socket, so a disconnect() then sends the
-    /// leave at once.
-    private var rebuildingRecoveredSession = false
-    /// The leave was sent during such a rebuild; the recovery then finishes without sending it again.
+    /// The leave was sent during a rebuild (`RecoveryStep.rebuilding`); the recovery then finishes
+    /// without sending it again. It belongs to the recovery, not to the step: the recovery reads
+    /// it after the rebuild has ended (`endRebuild()`, `settleRebuild()`), and it stays set until
+    /// the session is reset.
     private var leaveSentDuringRebuild = false
     /// Counts the recoveries started: a recovery completes only while it is still the latest one.
     private var recoverySerial = 0
@@ -201,6 +240,16 @@ final class ConnectionLifecycle: @unchecked Sendable {
         return state == .recovering
     }
 
+    /// The step of the recovery under way; nil when no recovery is under way.
+    var currentRecoveryStep: RecoveryStep? {
+        lock.lock()
+        defer { lock.unlock() }
+        if case let .recovering(step) = stage {
+            return step
+        }
+        return nil
+    }
+
     /// From the loss until the recovery completes: while recovering, and after the peers were
     /// rebuilt while the published streams are offered again. Every application action fails
     /// during it, and a connect() waits for its outcome.
@@ -224,7 +273,9 @@ final class ConnectionLifecycle: @unchecked Sendable {
     /// `recoverSession` answered `recovered: true` and the attempt is rebuilding the peers.
     func beginRebuild() {
         lock.lock()
-        rebuildingRecoveredSession = true
+        if state == .recovering {
+            stage = .recovering(.rebuilding)
+        }
         lock.unlock()
     }
 
@@ -232,8 +283,15 @@ final class ConnectionLifecycle: @unchecked Sendable {
     /// is not during a rebuild.
     func endRebuild() {
         lock.lock()
-        rebuildingRecoveredSession = false
+        endRebuildHoldingLock()
         lock.unlock()
+    }
+
+    /// A recovery that was rebuilding goes back to attempting. The caller holds `lock`.
+    private func endRebuildHoldingLock() {
+        if stage == .recovering(.rebuilding) {
+            stage = .recovering(.attempting)
+        }
     }
 
     /// Called by disconnect() during a recovery: true when an attempt is rebuilding a recovered
@@ -243,7 +301,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
         defer {
             lock.unlock()
         }
-        guard state == .recovering, rebuildingRecoveredSession, !leaveSentDuringRebuild else {
+        guard stage == .recovering(.rebuilding), !leaveSentDuringRebuild else {
             return false
         }
         leaveSentDuringRebuild = true
@@ -423,7 +481,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
             connectSetup.handOver = .claimed
             return false
         }
-        state = .connected
+        stage = .connected
         connectSetup.endSetup()
         markConnected()
         return true
@@ -432,7 +490,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
     func connectFailed() {
         lock.lock()
         defer { lock.unlock() }
-        state = .idle
+        stage = .idle
         connectSetup.endSetup()
     }
 
@@ -554,7 +612,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
             pending.append(readyWaiter)
         }
         if was != .recovering {
-            state = .idle
+            stage = .idle
             generation &+= 1
         }
         lock.unlock()
@@ -629,7 +687,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
             if loss.isTerminal {
                 // A reserved close ends the session, as it does for an established one. connect()
                 // hands the session over to that end, which waits for connect() to stop, and throws
-                state = .idle
+                stage = .idle
                 generation &+= 1
                 connectSetup.handOver = .pending
                 connectSetup.handOverEndsSession = true
@@ -637,7 +695,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
             }
             // The session exists from the setup reply on: the loss starts a recovery, and
             // connect() hands the session over to it (`ConnectHandOver`)
-            state = .recovering
+            stage = .recovering(.attempting)
             lossDuringStep = false
             terminalCode = nil
             recoverySerial &+= 1
@@ -650,12 +708,12 @@ final class ConnectionLifecycle: @unchecked Sendable {
                 // No session from here on: a second loss before the teardown finishes is ignored.
                 // A connect() still waiting for the first ready fails with the terminal error as
                 // the end begins (`beginEnding`).
-                state = .idle
+                stage = .idle
                 generation &+= 1
                 moveReadyWaiterToRecoveryOutcomeHoldingLock()?.resume(throwing: BandwidthRTCError.notConnected)
                 return .endSession
             }
-            state = .recovering
+            stage = .recovering(.attempting)
             lossDuringStep = false
             terminalCode = nil
             recoverySerial &+= 1
@@ -681,7 +739,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
         defer { lock.unlock() }
         attempts += 1
         lossDuringStep = false
-        rebuildingRecoveredSession = false
+        endRebuildHoldingLock()
         return attempts
     }
 
@@ -716,7 +774,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
             lock.unlock()
             return false
         }
-        state = .connected
+        stage = .connected
         markConnected()
         let pending = waiters
         waiters.removeAll()
@@ -754,7 +812,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
         defer {
             lock.unlock()
         }
-        rebuildingRecoveredSession = false
+        endRebuildHoldingLock()
         if leaveRequested {
             return .left(leaveSent: leaveSentDuringRebuild)
         }
@@ -767,7 +825,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
             pendingLoss = nil
             return .lost(missed)
         }
-        state = .republishing
+        stage = .republishing
         return .back
     }
 
@@ -910,15 +968,15 @@ final class ConnectionLifecycle: @unchecked Sendable {
 
     // MARK: Private
 
-    private func lockedReset(to newState: State) -> [CheckedContinuation<Void, Error>] {
+    private func lockedReset(to newState: Stage) -> [CheckedContinuation<Void, Error>] {
         lock.lock()
         defer { lock.unlock() }
         return resetHoldingLock(to: newState)
     }
 
     /// The reset itself; the caller holds `lock`.
-    private func resetHoldingLock(to newState: State) -> [CheckedContinuation<Void, Error>] {
-        state = newState
+    private func resetHoldingLock(to newState: Stage) -> [CheckedContinuation<Void, Error>] {
+        stage = newState
         generation &+= 1
         attempts = 0
         lossDuringStep = false
@@ -929,7 +987,6 @@ final class ConnectionLifecycle: @unchecked Sendable {
         // new generation
         connectSetup.handOverWaiter?.resume()
         connectSetup = ConnectSetup()
-        rebuildingRecoveredSession = false
         leaveSentDuringRebuild = false
         baseline = nil
         onReconnectingDelivered = false
