@@ -237,10 +237,14 @@ final class ErrorCodesTests: XCTestCase {
 
     // MARK: - Not reported: the application's own doing
 
-    /// connect() called while connected throws `alreadyConnected` and reports nothing (R-140).
+    /// connect() called while connected throws `alreadyConnected` and reports nothing (R-140). It
+    /// opens no connection, sends no new setup request and leaves the live connection open.
     func test_R139_R140_connectWhileConnectedIsNotReported() async throws {
         let h = RecoveryHarness()
         try await h.connect()
+        let connectsBefore = h.sig.connectCalledCount
+        let setupsBefore = h.sig.setMediaPreferencesCallCount
+        let disconnectsBefore = h.sig.disconnectCalledCount
 
         do {
             try await h.connect()
@@ -251,6 +255,9 @@ final class ErrorCodesTests: XCTestCase {
         let reported = await eventually(timeout: 0.3) { !h.events.errors.isEmpty }
         XCTAssertFalse(reported, "nothing to onDisconnected")
         XCTAssertTrue(h.sut.isConnected, "the live session is untouched")
+        XCTAssertEqual(h.sig.connectCalledCount, connectsBefore, "no new connection opened")
+        XCTAssertEqual(h.sig.setMediaPreferencesCallCount, setupsBefore, "no new setup request sent")
+        XCTAssertEqual(h.sig.disconnectCalledCount, disconnectsBefore, "the live connection is not closed")
     }
 
     /// A connect() the application abandons with disconnect() fails with `notConnected` and reports
