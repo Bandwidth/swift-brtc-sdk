@@ -792,7 +792,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
     /// The session is connected from here, before a released connect() returns.
     func recoveryComplete(recovery: Int) -> Bool {
         lock.lock()
-        guard state == .republishing || state == .connected || state == .idle, recoverySerial == recovery else {
+        guard state == .republishing || state == .connected, recoverySerial == recovery else {
             lock.unlock()
             return false
         }
@@ -834,6 +834,9 @@ final class ConnectionLifecycle: @unchecked Sendable {
             lock.unlock()
         }
         endRebuildHoldingLock()
+        if leaveRequested {
+            return .left(leaveSent: leaveSentDuringRebuild)
+        }
         guard state == .recovering else {
             return .back
         }
