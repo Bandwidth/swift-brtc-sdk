@@ -438,7 +438,8 @@ final class RecoveryReconnectCallbacksTests: XCTestCase {
 
         h.loseConnection()
         await waitFor("rebuild waiting for the new peers") { h.pcm.isSubscribeIcePending }
-        XCTAssertEqual(h.reconnectingCount, 1)
+        // onReconnecting is delivered on the main queue, not by the time the rebuild waits
+        await waitFor("onReconnecting") { h.reconnectingCount == 1 }
         await h.sut.disconnect()
         let afterDisconnect = h.events.timeline.count
         h.pcm.releaseSubscribeIce()

@@ -56,7 +56,8 @@ final class RecoveryConnectAtReadyTests: XCTestCase {
         h.loseConnection()
         await waitFor("recoverSession sent") { h.sig.isRecoverSessionPending }
         XCTAssertNil(outcome.value, "connect() waits for the recovery")
-        XCTAssertEqual(h.reconnectingCount, 1)
+        // onReconnecting is delivered on the main queue, not by the time recoverSession is sent
+        await waitFor("onReconnecting") { h.reconnectingCount == 1 }
 
         h.sig.releaseRecoverSession(with: .success(RecoveryHarness.recoveredResult()))
         await waitFor("connect() returned") { outcome.value != nil }
