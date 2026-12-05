@@ -415,6 +415,16 @@ final class ConnectionLifecycleTests: XCTestCase {
         XCTAssertFalse(settled.claimLeaveDuringRebuild(), "the rebuild is over")
     }
 
+    /// A rebuild begun when no recovery is under way (an attempt of a recovery that a new session
+    /// has replaced) changes nothing: the next recovery starts attempting.
+    func test_beginRebuild_outsideARecoveryChangesNothing() {
+        let lifecycle = connectedLifecycle()
+        lifecycle.beginRebuild()
+        XCTAssertEqual(lifecycle.decide(Self.nonTerminalLoss), .startRecovery)
+
+        XCTAssertFalse(lifecycle.claimLeaveDuringRebuild(), "the new recovery is attempting, not rebuilding")
+    }
+
     func test_nextAttempt_endsARebuild() {
         let lifecycle = recoveringLifecycle()
         lifecycle.beginRebuild()
