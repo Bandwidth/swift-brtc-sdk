@@ -405,8 +405,8 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// When the connection closes while this call is setting the session up: before the server's
     /// reply to the setup has reached the SDK, the call throws and nothing else happens; after
     /// that reply, the session exists, so the SDK recovers it like any lost connection
-    /// (`onReconnecting`), and the call returns once the session is back or throws if it cannot be
-    /// recovered. A close with a code reserved for "do not come back" (4401, 4409) after that reply
+    /// (`onReconnecting`), and the call returns once the session is back or throws the terminal
+    /// error (the one `onDisconnected` gets) if it cannot be recovered. A close with a code reserved for "do not come back" (4401, 4409) after that reply
     /// ends the session as it does for an established one (`onDisconnected` with
     /// `.nonRetryableClose`), and the call throws.
     public func connect(authParams: RtcAuthParams, options: RtcOptions? = nil) async throws {
@@ -1585,7 +1585,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         }
         // A connect() waiting for the recovery fails first, and one made during the teardown
         // fails at once: nothing will bring this session back to release it
-        lifecycle.beginEnding(generation: gen)
+        lifecycle.beginEnding(generation: gen, error: error)
         // The streams stop being held now; each keeps its track until its onStreamUnavailable
         // has been delivered below. One the application was never told about is dropped silently.
         var ended: [(streamId: String, emptyContainer: () -> Void)] = []
@@ -1828,8 +1828,9 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// is never sent, also not after the recovery: call it again once the session is back.
     /// When the connection is lost after the offer was sent and before the server's answer came,
     /// the call does not fail: the recovery offers the stream again, and the call returns that
-    /// stream once the session is back. It throws `notConnected` if the session does not come back
-    /// or `disconnect()` is called meanwhile, and `publishFailed` if offering it again fails.
+    /// stream once the session is back. It throws the terminal error if the session does not come
+    /// back, `notConnected` if `disconnect()` is called meanwhile, and `publishFailed` if offering
+    /// it again fails.
     /// A call that meets the media released by the application's `disconnect()` (with no lost
     /// connection first), before its offer was sent or after the answer came, throws
     /// `publishFailed("disconnect() was called while publishing")`; one whose offer was sent and
@@ -1982,8 +1983,9 @@ public final class BandwidthRTCClient: @unchecked Sendable {
 
     /// publish()'s offer was written and its answer was lost with the connection: waits for the
     /// recovery and returns the stream once that recovery has completed, having offered it again.
-    /// Throws, taking the stream back, when the session does not come back or the application
-    /// disconnects (`notConnected`), or when the recovery's republish failed (`publishFailed`).
+    /// Throws, taking the stream back: the terminal error when the session ends for good,
+    /// `notConnected` when the application disconnects (or the session is otherwise not back),
+    /// `publishFailed` when the recovery's republish failed.
     private func waitForTheRepublish(
         of stream: RTCMediaStream,
         signalingClient: any SignalingClientProtocol
@@ -1999,6 +2001,9 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             } else if !isConnected || !(peerConnectionManager?.publishedStreamIds().contains(stream.streamId) ?? false) {
                 outcome = BandwidthRTCError.notConnected
             }
+        } catch let ended as BandwidthRTCError where ended.terminal {
+            // The session ended for good: the terminal error, as onDisconnected gets it
+            outcome = ended
         } catch {
             outcome = BandwidthRTCError.notConnected
         }

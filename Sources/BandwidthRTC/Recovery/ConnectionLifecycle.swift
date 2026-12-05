@@ -513,11 +513,12 @@ final class ConnectionLifecycle: @unchecked Sendable {
     }
 
     /// The session cannot come back and is about to be torn down. A connect() waiting for the
-    /// recovery fails now, and one made from here on fails at once instead of waiting for a
-    /// session that will not return.
+    /// recovery (or for the first `ready`), and a publish() kept across the loss, fail now with
+    /// `error`, the terminal error onDisconnected gets; one made from here on fails at once instead
+    /// of waiting for a session that will not return.
     /// `gen` is the generation of the session that is ending; a newer one (a connect() made
     /// meanwhile) is left alone.
-    func beginEnding(generation gen: Int) {
+    func beginEnding(generation gen: Int, error: BandwidthRTCError) {
         lock.lock()
         guard generation == gen else {
             lock.unlock()
@@ -531,7 +532,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
             pending.append(readyWaiter)
         }
         lock.unlock()
-        failWaiters(pending)
+        failWaiters(pending, with: error)
     }
 
     /// The session is gone for good (terminal event delivered or leave completed).
@@ -595,11 +596,12 @@ final class ConnectionLifecycle: @unchecked Sendable {
         case .connected:
             if loss.isTerminal {
                 // No session from here on: a second loss before the teardown finishes is ignored.
-                // A connect() still waiting for the first ready fails.
+                // A connect() still waiting for the first ready fails with the terminal error as
+                // the end begins (`beginEnding`).
                 state = .idle
                 generation &+= 1
                 if let readyWaiter = takeReadyWaiterHoldingLock() {
-                    readyWaiter.resume(throwing: BandwidthRTCError.notConnected)
+                    waiters.append(readyWaiter)
                 }
                 return .endSession
             }
@@ -900,9 +902,9 @@ final class ConnectionLifecycle: @unchecked Sendable {
         return pending
     }
 
-    private func failWaiters(_ pending: [CheckedContinuation<Void, Error>]) {
+    private func failWaiters(_ pending: [CheckedContinuation<Void, Error>], with error: BandwidthRTCError = .notConnected) {
         for waiter in pending {
-            waiter.resume(throwing: BandwidthRTCError.notConnected)
+            waiter.resume(throwing: error)
         }
     }
 }
