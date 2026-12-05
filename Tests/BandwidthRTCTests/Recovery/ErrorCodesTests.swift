@@ -55,9 +55,9 @@ final class ErrorCodesTests: XCTestCase {
         XCTAssertEqual(h.events.errors.first?.code, .connectFailed, file: file, line: line)
         XCTAssertEqual(h.events.errors.first?.terminal, true, file: file, line: line)
         XCTAssertEqual(h.connectAttempts, [nil], "no recovery", file: file, line: line)
-        XCTAssertEqual(h.reconnectingCount, 0, file: file, line: line)
-        XCTAssertEqual(h.events.readyCount, 0, file: file, line: line)
-        XCTAssertFalse(h.sut.isConnected, file: file, line: line)
+        XCTAssertEqual(h.reconnectingCount, 0, "no onReconnecting", file: file, line: line)
+        XCTAssertEqual(h.events.readyCount, 0, "no onReady", file: file, line: line)
+        XCTAssertFalse(h.sut.isConnected, "not connected", file: file, line: line)
     }
 
     // MARK: - By code
@@ -219,6 +219,8 @@ final class ErrorCodesTests: XCTestCase {
     func test_R139k_setupFailingAfterTheSetupAnswerWithoutALossIsConnectFailed() async throws {
         let h = RecoveryHarness()
         h.recordReconnectCallbacks()
+        // The gateway sends `ready` once the initial offers are answered, which never happens here
+        h.sig.readyAfterSetup = nil
         // The setup answer carries an initial offer, so connect() applies one and that fails
         h.sig.setMediaPreferencesResult = SetMediaPreferencesResult(
             endpointId: "mock-endpoint",
