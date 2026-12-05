@@ -219,10 +219,19 @@ final class ErrorCodesTests: XCTestCase {
     func test_R139k_setupFailingAfterTheSetupAnswerWithoutALossIsConnectFailed() async throws {
         let h = RecoveryHarness()
         h.recordReconnectCallbacks()
+        // The setup answer carries an initial offer, so connect() applies one and that fails
+        h.sig.setMediaPreferencesResult = SetMediaPreferencesResult(
+            endpointId: "mock-endpoint",
+            deviceId: "mock-device",
+            publishSdpOffer: SdpOffer(peerType: "publish", sdpOffer: "setup-publish-offer"),
+            subscribeSdpOffer: SdpOffer(peerType: "subscribe", sdpOffer: "setup-subscribe-offer")
+        )
         let failure = BandwidthRTCError.sdpNegotiationFailed("initial offer could not be applied")
         h.pcm.shouldThrowOnAnswerInitialOffer = failure
+        XCTAssertEqual(h.pcm.answerInitialOfferCallCount, 0)
 
         await assertConnectFailsAndIsReportedOnce(h, thrown: failure)
+        XCTAssertGreaterThan(h.pcm.answerInitialOfferCallCount, 0, "an initial offer was applied")
         XCTAssertEqual(h.sig.disconnectCalledCount, 1, "the session it had begun is ended, with the leave")
     }
 
