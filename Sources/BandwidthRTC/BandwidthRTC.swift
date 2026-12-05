@@ -554,8 +554,8 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         // Register event handlers before connecting
         await registerEventHandlers(on: sig)
 
-        // Connect WebSocket. The setup's requests are bound to this connection
-        // (`SignalingRequestOrigin`).
+        // Connect WebSocket. The setup's requests name this connection (see
+        // `SignalingClientProtocol`).
         let connection = try await sig.connect(authParams: authParams, options: options, recoverAttempt: nil)
 
         // A reconnect is about to close the previous session's peer connections
@@ -568,9 +568,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         // Send setMediaPreferences to initiate the signaling flow.
         // The server responds with endpointId, deviceId, publishSdpOffer, and subscribeSdpOffer.
         let autoAccept = options?.autoAccept ?? true
-        let mediaResult = try await SignalingRequestOrigin.boundTo(connection) {
-            try await sig.setMediaPreferences(autoAccept: autoAccept)
-        }
+        let mediaResult = try await sig.setMediaPreferences(autoAccept: autoAccept, on: connection)
         // The setup reply has reached the SDK: from here on a lost connection starts a recovery,
         // which connect() settles with. A close reported just before this point came after the
         // reply was read, and is reported again now.
@@ -609,9 +607,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         if let publishOffer {
             Logger.shared.debug("Answering initial publish SDP offer (no tracks)...")
             let publishAnswer = try await pcMgr.answerInitialOffer(sdpOffer: publishOffer.sdpOffer, pcType: .publish, metadata: nil, streamMetadata: nil)
-            try await SignalingRequestOrigin.boundTo(connection) {
-                try await sig.answerSdp(sdpAnswer: publishAnswer, peerType: "publish")
-            }
+            try await sig.answerSdp(sdpAnswer: publishAnswer, peerType: "publish", on: connection)
             Logger.shared.debug("Initial publish SDP answer sent")
         }
 
@@ -623,9 +619,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
                 metadata: subscribeOffer.trackMetadata,
                 streamMetadata: subscribeOffer.streamMetadata
             )
-            try await SignalingRequestOrigin.boundTo(connection) {
-                try await sig.answerSdp(sdpAnswer: subscribeAnswer, peerType: "subscribe")
-            }
+            try await sig.answerSdp(sdpAnswer: subscribeAnswer, peerType: "subscribe", on: connection)
             Logger.shared.debug("Initial subscribe SDP answer sent")
         }
     }
@@ -1087,7 +1081,8 @@ public final class BandwidthRTCClient: @unchecked Sendable {
                 await endSessionForGood(.nonRetryableClose(code), generation: gen, session: session)
                 return
             }
-            if outcome == .recovered {
+            // A recovered attempt has its connection: its connect returned
+            if outcome == .recovered, let attemptConnection {
                 let settled = await completeRecovery(
                     generation: gen,
                     session: session,
@@ -1203,8 +1198,8 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         // Whatever the previous attempt left behind (a socket whose send failed can still be
         // marked connected) is dropped first, so this connect cannot fail with alreadyConnected
         await sig.abandon()
-        // Every request of this attempt (its republish included) is bound to its connection
-        // (`SignalingRequestOrigin`): one still pending when this connection is lost is never
+        // Every request of this attempt (its republish included) names its connection (see
+        // `SignalingClientProtocol`): one still pending when this connection is lost is never
         // written on the next attempt's
         let connection: Int
         do {
@@ -1236,9 +1231,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         let publishOffer: SdpOffer?
         let subscribeOffer: SdpOffer?
         do {
-            let result = try await SignalingRequestOrigin.boundTo(connection) {
-                try await sig.recoverSession(params: params)
-            }
+            let result = try await sig.recoverSession(params: params, on: connection)
             windowWatch.cancel()
             guard result.recovered == true else {
                 Logger.shared.warn("Gateway cannot recover the session (\(result.reason ?? "no reason"))")
@@ -1264,9 +1257,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             // brought no stream back; its `ready` is not passed on (a recovered socket).
             Logger.shared.warn("recoverSession is not known to this gateway - setting the session up on the same connection")
             do {
-                let media = try await SignalingRequestOrigin.boundTo(connection) {
-                    try await sig.setMediaPreferences(autoAccept: self.options?.autoAccept ?? true)
-                }
+                let media = try await sig.setMediaPreferences(autoAccept: self.options?.autoAccept ?? true, on: connection)
                 publishOffer = media.publishSdpOffer
                 subscribeOffer = media.subscribeSdpOffer
             } catch {
@@ -1387,7 +1378,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         recovery: Int,
         streamsAtLoss: Set<String>,
         trackIdsAtLoss: [String: String],
-        connection: Int?
+        connection: Int
     ) async -> Bool {
         beforeSessionMarkedBack?()
         // One step decides whether the application has left, the connection was lost again, or
@@ -1825,7 +1816,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// renegotiate once for all of them. A no-op when nothing was ever published.
     /// `connection` is the recovery attempt's: the offer is never written on another connection
     /// (a loss during the republish starts the next attempt on a new connection).
-    private func republishRetainedStreams(connection: Int?) async throws {
+    private func republishRetainedStreams(connection: Int) async throws {
         guard let pcManager = peerConnectionManager, let signalingClient = signaling else {
             throw BandwidthRTCError.notConnected
         }
@@ -1847,9 +1838,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
 
         try await publishLock.withLock {
             let localOffer = try await pcManager.createPublishOffer()
-            let result = try await SignalingRequestOrigin.boundTo(connection) {
-                try await signalingClient.offerSdp(sdpOffer: localOffer, peerType: "publish")
-            }
+            let result = try await signalingClient.offerSdp(sdpOffer: localOffer, peerType: "publish", on: connection)
             try await pcManager.applyPublishAnswer(localOffer: localOffer, remoteAnswer: result.sdpAnswer)
         }
         Logger.shared.info("Republished retained streams")
@@ -1983,9 +1972,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             //    and the track added for it is taken back.
             let result: OfferSdpResult
             do {
-                result = try await SignalingRequestOrigin.boundTo(connection) {
-                    try await signalingClient.offerSdp(sdpOffer: localOffer, peerType: "publish")
-                }
+                result = try await signalingClient.offerSdp(sdpOffer: localOffer, peerType: "publish", on: connection)
             } catch BandwidthRTCError.notConnected {
                 pcManager.removeLocalTracks(streamId: mediaStream.streamId)
                 Logger.shared.info("publish: the connection was lost before the offer went out - not sent")
@@ -2098,9 +2085,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
                     throw BandwidthRTCError.notConnected
                 }
                 let localOffer = try await pcManager.createPublishOffer()
-                let result = try await SignalingRequestOrigin.boundTo(connection) {
-                    try await signalingClient.offerSdp(sdpOffer: localOffer, peerType: "publish")
-                }
+                let result = try await signalingClient.offerSdp(sdpOffer: localOffer, peerType: "publish", on: connection)
                 try await pcManager.applyPublishAnswer(localOffer: localOffer, remoteAnswer: result.sdpAnswer)
             }
         } catch BandwidthRTCError.notConnected {
@@ -2165,7 +2150,8 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// The signaling client and the number of its current connection, for an application action
     /// that is starting. The number is read before the connected check: if a loss comes first,
     /// the check fails (the session is recovering); if it comes later, the number is the lost
-    /// connection's, and the action's request is refused on any other (`SignalingRequestOrigin`).
+    /// connection's, and the action's request is refused on any other (see
+    /// `SignalingClientProtocol`).
     private func signalingForApplicationAction() async throws -> (any SignalingClientProtocol, Int) {
         guard let sig = signaling else {
             throw BandwidthRTCError.notConnected
@@ -2194,9 +2180,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         // During a recovery: not connected, so this fails at once and is never sent
         let (sig, connection) = try await signalingForApplicationAction()
         hasActiveCall = true
-        return try await SignalingRequestOrigin.boundTo(connection) {
-            try await sig.requestOutboundConnection(id: id, type: type)
-        }
+        return try await sig.requestOutboundConnection(id: id, type: type, on: connection)
     }
 
     /// Hang up a connection.
@@ -2206,9 +2190,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         // During a recovery: not connected, so this fails at once and is never sent
         let (sig, connection) = try await signalingForApplicationAction()
         Logger.shared.info("hangupConnection called (endpoint=\(endpoint), type=\(type))")
-        let result = try await SignalingRequestOrigin.boundTo(connection) {
-            try await sig.hangupConnection(endpoint: endpoint, type: type)
-        }
+        let result = try await sig.hangupConnection(endpoint: endpoint, type: type, on: connection)
         Logger.shared.info("hangupConnection succeeded (result=\(result.result ?? "nil")) — clearing active call")
         hasActiveCall = false
         return result
@@ -2222,9 +2204,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         // During a recovery: not connected, so this fails at once and is never sent
         let (sig, connection) = try await signalingForApplicationAction()
         Logger.shared.info("acceptStream called")
-        try await SignalingRequestOrigin.boundTo(connection) {
-            try await sig.acceptStream()
-        }
+        try await sig.acceptStream(on: connection)
         Logger.shared.debug("acceptStream succeeded")
     }
 
@@ -2236,9 +2216,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         // During a recovery: not connected, so this fails at once and is never sent
         let (sig, connection) = try await signalingForApplicationAction()
         Logger.shared.info("declineStream called")
-        try await SignalingRequestOrigin.boundTo(connection) {
-            try await sig.declineStream()
-        }
+        try await sig.declineStream(on: connection)
         Logger.shared.debug("declineStream succeeded")
     }
 
@@ -2274,12 +2252,16 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         // Handle incoming SDP offers, routed by peerType (see handleSdpOffer).
         await signaling.onEvent("sdpOffer") { [weak self] data in
             guard let self else { return }
+            // The connection the offer arrived on: its answer is written only there. The signaling
+            // client delivers every notification with it set.
+            guard let connection = SignalingRequestOrigin.deliveringConnection else {
+                Logger.shared.warn("SDP offer delivered with no connection - not answered")
+                return
+            }
             // Counted from arrival, before the hop, until it has been answered or dropped (see
             // GatewayOfferTracker); the session it arrived in decides whether it is answered
             self.gatewayOffers.begin()
             let session = self.lifecycle.currentSession
-            // The connection the offer arrived on: its answer is written only there
-            let connection = SignalingRequestOrigin.deliveringConnection
             Task {
                 await self.handleSdpOffer(data, session: session, connection: connection)
                 self.gatewayOffers.end()
@@ -2339,7 +2321,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// ICE restart on the publishing connection (the gateway owns ICE restart end-to-end - the
     /// SDK never initiates one itself); anything else, including a missing `peerType` for older
     /// gateways, is the existing subscribe renegotiation.
-    private func handleSdpOffer(_ data: Data, session: Int, connection: Int?) async {
+    private func handleSdpOffer(_ data: Data, session: Int, connection: Int) async {
         Logger.shared.debug(">>> SDP offer received (\(data.count) bytes)")
 
         guard hasActiveCall else {
@@ -2372,7 +2354,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     private func handleSubscribeSdpOffer(
         _ notification: SDPOfferNotification,
         session: Int,
-        connection: Int?,
+        connection: Int,
         pcManager: any PeerConnectionManagerProtocol,
         sig: any SignalingClientProtocol
     ) async {
@@ -2394,9 +2376,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
                 Logger.shared.debug("Subscribe SDP offer applied after disconnect() - not answered")
                 return
             }
-            try await SignalingRequestOrigin.boundTo(connection) {
-                try await sig.answerSdp(sdpAnswer: answerSdp, peerType: "subscribe")
-            }
+            try await sig.answerSdp(sdpAnswer: answerSdp, peerType: "subscribe", on: connection)
 
             Logger.shared.debug("<<< Subscribe SDP answer sent (revision=\(notification.sdpRevision.map(String.init) ?? "auto"))")
         } catch BandwidthRTCError.notConnected {
@@ -2414,7 +2394,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     private func handlePublishSdpOffer(
         _ notification: SDPOfferNotification,
         session: Int,
-        connection: Int?,
+        connection: Int,
         pcManager: any PeerConnectionManagerProtocol,
         sig: any SignalingClientProtocol
     ) async {
@@ -2433,9 +2413,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
                 Logger.shared.debug("Publish SDP offer applied after disconnect() - not answered")
                 return
             }
-            try await SignalingRequestOrigin.boundTo(connection) {
-                try await sig.answerSdp(sdpAnswer: answerSdp, peerType: "publish")
-            }
+            try await sig.answerSdp(sdpAnswer: answerSdp, peerType: "publish", on: connection)
 
             Logger.shared.debug("<<< Publish SDP answer sent (revision=\(notification.sdpRevision.map(String.init) ?? "auto"))")
         } catch BandwidthRTCError.notConnected {

@@ -152,7 +152,7 @@ final class SignalingClientTests: XCTestCase {
 
         // Start an RPC call that will block waiting for a response
         let rpcTask = Task<SetMediaPreferencesResult?, Never> {
-            try? await sut.setMediaPreferences()
+            try? await sut.setMediaPreferences(on: sut.currentConnectionNumber())
         }
         try await Task.sleep(nanoseconds: 20_000_000)
 
@@ -175,7 +175,7 @@ final class SignalingClientTests: XCTestCase {
 
         // Launch RPC call
         let rpcTask = Task {
-            try await sut.setMediaPreferences()
+            try await sut.setMediaPreferences(on: sut.currentConnectionNumber())
         }
         try await Task.sleep(nanoseconds: 20_000_000)
 
@@ -198,7 +198,7 @@ final class SignalingClientTests: XCTestCase {
         try await Task.sleep(nanoseconds: 50_000_000)
         connectTask.cancel()
 
-        let rpcTask = Task { try await sut.setMediaPreferences() }
+        let rpcTask = Task { try await sut.setMediaPreferences(on: sut.currentConnectionNumber()) }
         try await Task.sleep(nanoseconds: 20_000_000)
 
         let errorJson = """
@@ -219,7 +219,7 @@ final class SignalingClientTests: XCTestCase {
         try await Task.sleep(nanoseconds: 50_000_000)
         connectTask.cancel()
 
-        let rpcTask = Task { try await sut.setMediaPreferences() }
+        let rpcTask = Task { try await sut.setMediaPreferences(on: sut.currentConnectionNumber()) }
         try await Task.sleep(nanoseconds: 20_000_000)
 
         let errorJson = """
@@ -239,7 +239,7 @@ final class SignalingClientTests: XCTestCase {
 
     func testCallThrowsWhenNotConnected() async {
         let sut = SignalingClient { _ in (MockWebSocket(), nil) }
-        await XCTAssertThrowsErrorAsync(try await sut.setMediaPreferences()) { error in
+        await XCTAssertThrowsErrorAsync(try await sut.setMediaPreferences(on: sut.currentConnectionNumber())) { error in
             XCTAssertEqual(error as? BandwidthRTCError, .notConnected)
         }
     }
@@ -425,9 +425,7 @@ final class SignalingClientTests: XCTestCase {
         let refused = LockedBox<Error?>(nil)
         let stale = Task {
             do {
-                _ = try await SignalingRequestOrigin.boundTo(startedOn) {
-                    try await sut.offerSdp(sdpOffer: "stale-offer", peerType: "publish")
-                }
+                _ = try await sut.offerSdp(sdpOffer: "stale-offer", peerType: "publish", on: startedOn)
             } catch {
                 refused.value = error
             }
@@ -450,9 +448,7 @@ final class SignalingClientTests: XCTestCase {
         let current = await sut.currentConnectionNumber()
 
         let appTask = Task {
-            _ = try? await SignalingRequestOrigin.boundTo(current) {
-                try await sut.offerSdp(sdpOffer: "app-offer", peerType: "publish")
-            }
+            _ = try? await sut.offerSdp(sdpOffer: "app-offer", peerType: "publish", on: current)
         }
         await waitFor("the application request written") { mockWS.sentStrings().contains(where: { $0.contains("app-offer") }) }
         await sut.abandon()

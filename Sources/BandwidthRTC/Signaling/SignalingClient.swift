@@ -58,8 +58,8 @@ actor SignalingClient {
 
     // WebSocket state
     private var webSocket: (any WebSocketProtocol)?
-    /// The current connection's number: one more at every connect. A bound request
-    /// (`SignalingRequestOrigin`) is written only on its own connection.
+    /// The current connection's number: one more at every connect. A request is written only on
+    /// the connection it names (see `SignalingClientProtocol`).
     private var connectionNumber = 0
     private var urlSession: URLSession?
     private var receiveTask: Task<Void, Never>?
@@ -286,48 +286,48 @@ actor SignalingClient {
 
     // MARK: - RPC Methods
 
-    func setMediaPreferences(autoAccept: Bool = true) async throws -> SetMediaPreferencesResult {
-        let result = try await call(method: "setMediaPreferences", params: SetMediaPreferencesParams(autoAccept: autoAccept))
+    func setMediaPreferences(autoAccept: Bool = true, on connection: Int) async throws -> SetMediaPreferencesResult {
+        let result = try await call(method: "setMediaPreferences", params: SetMediaPreferencesParams(autoAccept: autoAccept), on: connection)
         guard let result else {
             return SetMediaPreferencesResult(endpointId: nil, deviceId: nil, publishSdpOffer: nil, subscribeSdpOffer: nil)
         }
         return try result.decode(SetMediaPreferencesResult.self)
     }
 
-    func recoverSession(params: RecoverSessionParams) async throws -> RecoverSessionResult {
-        let result = try await call(method: "recoverSession", params: params)
+    func recoverSession(params: RecoverSessionParams, on connection: Int) async throws -> RecoverSessionResult {
+        let result = try await call(method: "recoverSession", params: params, on: connection)
         guard let result else {
             throw BandwidthRTCError.sdpNegotiationFailed("No result from recoverSession")
         }
         return try result.decode(RecoverSessionResult.self)
     }
 
-    func offerSdp(sdpOffer: String, peerType: String) async throws -> OfferSdpResult {
+    func offerSdp(sdpOffer: String, peerType: String, on connection: Int) async throws -> OfferSdpResult {
         let params = OfferSdpParams(sdpOffer: sdpOffer, peerType: peerType)
-        let result = try await call(method: "offerSdp", params: params)
+        let result = try await call(method: "offerSdp", params: params, on: connection)
         guard let result else {
             throw BandwidthRTCError.sdpNegotiationFailed("No result from offerSdp")
         }
         return try result.decode(OfferSdpResult.self)
     }
 
-    func answerSdp(sdpAnswer: String, peerType: String) async throws {
+    func answerSdp(sdpAnswer: String, peerType: String, on connection: Int) async throws {
         let params = AnswerSdpParams(peerType: peerType, sdpAnswer: sdpAnswer)
-        _ = try await call(method: "answerSdp", params: params)
+        _ = try await call(method: "answerSdp", params: params, on: connection)
     }
 
-    func requestOutboundConnection(id: String, type: EndpointType) async throws -> OutboundConnectionResult {
+    func requestOutboundConnection(id: String, type: EndpointType, on connection: Int) async throws -> OutboundConnectionResult {
         let params = RequestOutboundConnectionParams(id: id, type: type)
-        let result = try await call(method: "requestOutboundConnection", params: params)
+        let result = try await call(method: "requestOutboundConnection", params: params, on: connection)
         guard let result else {
             return OutboundConnectionResult(accepted: false)
         }
         return try result.decode(OutboundConnectionResult.self)
     }
 
-    func hangupConnection(endpoint: String, type: EndpointType) async throws -> HangupResult {
+    func hangupConnection(endpoint: String, type: EndpointType, on connection: Int) async throws -> HangupResult {
         let params = HangupConnectionParams(endpoint: endpoint, type: type)
-        let result = try await call(method: "hangupConnection", params: params)
+        let result = try await call(method: "hangupConnection", params: params, on: connection)
         guard let result else {
             return HangupResult(result: nil)
         }
@@ -339,24 +339,24 @@ actor SignalingClient {
         return try result.decode(HangupResult.self)
     }
 
-    func acceptStream() async throws {
-        _ = try await call(method: "acceptStream", params: EmptyParams())
+    func acceptStream(on connection: Int) async throws {
+        _ = try await call(method: "acceptStream", params: EmptyParams(), on: connection)
     }
 
-    func declineStream() async throws {
-        _ = try await call(method: "declineStream", params: EmptyParams())
+    func declineStream(on connection: Int) async throws {
+        _ = try await call(method: "declineStream", params: EmptyParams(), on: connection)
     }
 
     // MARK: - Private: JSON-RPC Call/Notify
 
-    private func call<P: Encodable>(method: String, params: P) async throws -> AnyCodable? {
+    private func call<P: Encodable>(method: String, params: P, on connection: Int) async throws -> AnyCodable? {
         guard let webSocket, isConnected else {
             throw BandwidthRTCError.notConnected
         }
-        // A bound request is written only on its own connection: after that connection is lost
-        // it fails with notConnected and is never sent, on a recovery's connection or later
-        if let boundTo = SignalingRequestOrigin.boundConnection, boundTo != connectionNumber {
-            log.info("RPC \(method) refused: it belongs to connection \(boundTo), the current one is \(connectionNumber)")
+        // A request is written only on the connection it names: after that connection is lost it
+        // fails with notConnected and is never sent, on a recovery's connection or later
+        guard connection == connectionNumber else {
+            log.info("RPC \(method) refused: it belongs to connection \(connection), the current one is \(connectionNumber)")
             throw BandwidthRTCError.notConnected
         }
 
@@ -605,16 +605,14 @@ actor SignalingClient {
             return
         }
         let replied = PingReplyFlag()
-        // Bound to this connection: a ping that only gets to run after a newer connect() is not
-        // written on the newer connection
+        // This connection's: a ping that only gets to run after a newer connect() is not written
+        // on the newer connection
         let connection = connectionNumber
         Task { [weak self] in
             // Any answer counts, an RPC error included; a request that failed without an answer
             // (the reply timeout, a dropped socket) does not
             do {
-                _ = try await SignalingRequestOrigin.boundTo(connection) {
-                    try await self?.call(method: "ping", params: EmptyParams())
-                }
+                _ = try await self?.call(method: "ping", params: EmptyParams(), on: connection)
                 replied.set()
             } catch BandwidthRTCError.rpcError {
                 replied.set()

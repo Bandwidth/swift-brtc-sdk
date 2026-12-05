@@ -71,7 +71,7 @@ final class RecoveryIdentityTests: XCTestCase {
         socket.response = HTTPURLResponse(url: URL(string: "wss://gateway.example")!, statusCode: 409, httpVersion: nil, headerFields: nil)
         socket.enqueueError(URLError(.badServerResponse))
 
-        await XCTAssertThrowsErrorAsync(try await sut.recoverSession(params: Self.recoverParams)) { _ in }
+        await XCTAssertThrowsErrorAsync(try await sut.recoverSession(params: Self.recoverParams, on: sut.currentConnectionNumber())) { _ in }
         let opened = await sut.isSocketOpen()
         XCTAssertFalse(opened)
     }
@@ -87,7 +87,7 @@ final class RecoveryIdentityTests: XCTestCase {
         socket.response = HTTPURLResponse(url: URL(string: "wss://gateway.example")!, statusCode: 101, httpVersion: nil, headerFields: nil)
         socket.enqueueError(URLError(.networkConnectionLost))
 
-        await XCTAssertThrowsErrorAsync(try await sut.recoverSession(params: Self.recoverParams)) { _ in }
+        await XCTAssertThrowsErrorAsync(try await sut.recoverSession(params: Self.recoverParams, on: sut.currentConnectionNumber())) { _ in }
         let opened = await sut.isSocketOpen()
         XCTAssertTrue(opened)
     }
@@ -111,7 +111,7 @@ final class RecoveryIdentityTests: XCTestCase {
         let failed = LockedBox(false)
         Task {
             do {
-                _ = try await sut.recoverSession(params: Self.recoverParams)
+                _ = try await sut.recoverSession(params: Self.recoverParams, on: sut.currentConnectionNumber())
             } catch {
                 outcome.value = error
             }
@@ -375,7 +375,7 @@ final class RecoveryIdentityTests: XCTestCase {
         let sut = makeSignalingClient(recorder, uniqueId: "r93")
         try await sut.connect(authParams: RtcAuthParams(endpointToken: "r93-token"), options: nil, recoverAttempt: nil)
         let request = Task {
-            try await sut.setMediaPreferences(autoAccept: true)
+            try await sut.setMediaPreferences(autoAccept: true, on: sut.currentConnectionNumber())
         }
         let socket = try XCTUnwrap(recorder.sockets.first)
         await waitFor("setMediaPreferences sent") { socket.sentStrings().contains { $0.contains("setMediaPreferences") } }
