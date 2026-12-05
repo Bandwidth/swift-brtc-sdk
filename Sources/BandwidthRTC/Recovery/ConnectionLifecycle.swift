@@ -134,20 +134,8 @@ final class ConnectionLifecycle: @unchecked Sendable {
     /// reported ended): a connect() that would wait for the recovery's outcome is rejected at
     /// once, since nothing will release it.
     private var ending = false
-    /// The application's connect() has received the setup reply: from here on a loss while it is
-    /// still connecting starts a recovery.
-    private var setupAnswered = false
-    /// A socket close reported while connecting, before connect() took in the setup reply. When
-    /// that reply has nevertheless arrived, it was read before the close, so the close is a loss
-    /// after the setup reply (`setupReplyReceived()`).
-    private var closeBeforeSetupReply: ConnectionLoss?
-    /// Where a recovery started during connect() stands with that connect() (`ConnectHandOver`).
-    private var connectHandOver: ConnectHandOver = .none
-    /// The recovery task waiting for connect() to stop (`waitForConnectHandOver()`).
-    private var handOverWaiter: CheckedContinuation<Void, Never>?
-    /// The loss behind `connectHandOver` was a reserved close: connect() hands the session over to
-    /// its end, and throws.
-    private var connectHandOverEndsSession = false
+    /// The application's connect(): its setup reply, and the hand-over of a loss during it.
+    private var connectSetup = ConnectSetup()
     /// The application's connect() calls made during a recovery, waiting for its outcome.
     private var waiters: [CheckedContinuation<Void, Error>] = []
     private var pauseWaker: (() -> Void)?
@@ -393,13 +381,12 @@ final class ConnectionLifecycle: @unchecked Sendable {
     func connectSucceeded(markConnected: () -> Void) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        if connectHandOver == .pending {
-            connectHandOver = .claimed
+        if connectSetup.handOver == .pending {
+            connectSetup.handOver = .claimed
             return false
         }
         state = .connected
-        setupAnswered = false
-        closeBeforeSetupReply = nil
+        connectSetup.endSetup()
         markConnected()
         return true
     }
@@ -408,8 +395,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         state = .idle
-        setupAnswered = false
-        closeBeforeSetupReply = nil
+        connectSetup.endSetup()
     }
 
     // MARK: A loss during connect()
@@ -430,6 +416,32 @@ final class ConnectionLifecycle: @unchecked Sendable {
         case done
     }
 
+    /// Where the application's connect() stands with its setup reply and with a recovery (or a
+    /// session end) started by a loss after that reply. Reset with the session.
+    private struct ConnectSetup {
+        /// connect() has received the setup reply: from here on a loss while it is still
+        /// connecting starts a recovery.
+        var replyReceived = false
+        /// A socket close reported while connecting, before connect() took in the setup reply.
+        /// When that reply has nevertheless arrived, it was read before the close, so the close is
+        /// a loss after the setup reply (`setupReplyReceived()`).
+        var closeBeforeReply: ConnectionLoss?
+        /// Where a recovery started during connect() stands with that connect().
+        var handOver: ConnectHandOver = .none
+        /// The recovery task waiting for connect() to stop (`waitForConnectHandOver()`).
+        var handOverWaiter: CheckedContinuation<Void, Never>?
+        /// The loss behind `handOver` was a reserved close: connect() hands the session over to
+        /// its end, and throws.
+        var handOverEndsSession = false
+
+        /// connect() is done with its setup (the session is up, or connect() failed). A hand-over
+        /// already started is kept.
+        mutating func endSetup() {
+            replyReceived = false
+            closeBeforeReply = nil
+        }
+    }
+
     /// connect() has received the setup reply. Returns a socket close reported before connect()
     /// took the reply in (the reply was read before that close): the caller reports it again, and
     /// it is then a loss after the setup reply. Nil otherwise.
@@ -439,9 +451,9 @@ final class ConnectionLifecycle: @unchecked Sendable {
         guard state == .connecting else {
             return nil
         }
-        setupAnswered = true
-        let loss = closeBeforeSetupReply
-        closeBeforeSetupReply = nil
+        connectSetup.replyReceived = true
+        let loss = connectSetup.closeBeforeReply
+        connectSetup.closeBeforeReply = nil
         return loss
     }
 
@@ -449,7 +461,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
     var isSetupAnswered: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return setupAnswered
+        return connectSetup.replyReceived
     }
 
     /// Called by connect() once its setup has failed: true when a loss after the setup reply has
@@ -458,10 +470,10 @@ final class ConnectionLifecycle: @unchecked Sendable {
     func claimConnectHandOver() -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard connectHandOver == .pending else {
+        guard connectSetup.handOver == .pending else {
             return false
         }
-        connectHandOver = .claimed
+        connectSetup.handOver = .claimed
         return true
     }
 
@@ -470,7 +482,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
     var isConnectHandOverPending: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return connectHandOver == .pending || connectHandOver == .claimed
+        return connectSetup.handOver == .pending || connectSetup.handOver == .claimed
     }
 
     /// The recovery's side of the hand-over: returns once connect() is waiting for this recovery's
@@ -479,12 +491,12 @@ final class ConnectionLifecycle: @unchecked Sendable {
     func waitForConnectHandOver() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             lock.lock()
-            guard connectHandOver == .pending || connectHandOver == .claimed else {
+            guard connectSetup.handOver == .pending || connectSetup.handOver == .claimed else {
                 lock.unlock()
                 continuation.resume()
                 return
             }
-            handOverWaiter = continuation
+            connectSetup.handOverWaiter = continuation
             lock.unlock()
         }
     }
@@ -568,11 +580,11 @@ final class ConnectionLifecycle: @unchecked Sendable {
         case .idle:
             return .ignore
         case .connecting:
-            guard setupAnswered else {
+            guard connectSetup.replyReceived else {
                 // connect() fails on its own. A close is kept in case the setup reply was read
                 // before it (`setupReplyReceived()`).
                 if case .socketClosed = loss {
-                    closeBeforeSetupReply = loss
+                    connectSetup.closeBeforeReply = loss
                 }
                 return .ignore
             }
@@ -581,8 +593,8 @@ final class ConnectionLifecycle: @unchecked Sendable {
                 // hands the session over to that end, which waits for connect() to stop, and throws
                 state = .idle
                 generation &+= 1
-                connectHandOver = .pending
-                connectHandOverEndsSession = true
+                connectSetup.handOver = .pending
+                connectSetup.handOverEndsSession = true
                 return .endSession
             }
             // The session exists from the setup reply on: the loss starts a recovery, and
@@ -591,7 +603,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
             lossDuringStep = false
             terminalCode = nil
             recoverySerial &+= 1
-            connectHandOver = .pending
+            connectSetup.handOver = .pending
             return .startRecovery
         case .connected:
             if loss.isTerminal {
@@ -803,10 +815,10 @@ final class ConnectionLifecycle: @unchecked Sendable {
             lock.lock()
             var release: CheckedContinuation<Void, Never>?
             if releasingConnect {
-                connectHandOver = .done
-                release = handOverWaiter
-                handOverWaiter = nil
-                if connectHandOverEndsSession {
+                connectSetup.handOver = .done
+                release = connectSetup.handOverWaiter
+                connectSetup.handOverWaiter = nil
+                if connectSetup.handOverEndsSession {
                     // A reserved close ended the session: there is no recovery to wait for
                     lock.unlock()
                     release?.resume()
@@ -878,14 +890,10 @@ final class ConnectionLifecycle: @unchecked Sendable {
         terminalCode = nil
         leaveRequested = false
         ending = false
-        setupAnswered = false
-        closeBeforeSetupReply = nil
-        connectHandOver = .none
-        connectHandOverEndsSession = false
         // A recovery still waiting for a connect() that will not hand over goes on, and finds the
         // new generation
-        handOverWaiter?.resume()
-        handOverWaiter = nil
+        connectSetup.handOverWaiter?.resume()
+        connectSetup = ConnectSetup()
         rebuildingRecoveredSession = false
         leaveSentDuringRebuild = false
         baseline = nil
