@@ -1764,7 +1764,7 @@ public final class BandwidthRTCClient: @unchecked Sendable {
 
     /// A gateway heartbeat arrived; a gap of `heartbeatTimeout` after this one is a lost connection.
     private func gatewayHeartbeat() {
-        guard lifecycle.currentState == .connected else {
+        guard lifecycle.isConnectedState else {
             return
         }
         heartbeatWatchdog.heartbeat(

@@ -442,7 +442,7 @@ final class ConnectionLifecycleTests: XCTestCase {
         XCTAssertFalse(lifecycle.consumeLossDuringStep(), "handed back once")
     }
 
-    func test_settleRebuild_backMovesToConnectedWithTheRecoveryStillUnderWay() {
+    func test_settleRebuild_backMovesToRepublishingWithTheRecoveryStillUnderWay() {
         let lifecycle = recoveringLifecycle()
         XCTAssertTrue(lifecycle.claimReconnecting())
         _ = lifecycle.nextAttempt()
@@ -450,7 +450,7 @@ final class ConnectionLifecycleTests: XCTestCase {
 
         XCTAssertEqual(lifecycle.settleRebuild(), .back)
 
-        assertState(lifecycle, .connected)
+        assertState(lifecycle, .republishing)
         XCTAssertTrue(lifecycle.isConnectedState)
         XCTAssertFalse(lifecycle.isRecovering)
         XCTAssertTrue(lifecycle.isRecoveryUnderWay, "republishing until the recovery completes")
@@ -492,7 +492,7 @@ final class ConnectionLifecycleTests: XCTestCase {
         let lifecycle = republishingLifecycle()
         let generation = lifecycle.currentGeneration
 
-        XCTAssertEqual(lifecycle.requestLeave(), .connected)
+        XCTAssertEqual(lifecycle.requestLeave(), .republishing)
 
         assertState(lifecycle, .idle)
         XCTAssertNotEqual(lifecycle.currentGeneration, generation)

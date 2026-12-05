@@ -386,7 +386,7 @@ final class RecoverySuccessTests: XCTestCase {
 
         h.loseConnection()
         await waitFor("republish in flight") { reached.value }
-        XCTAssertEqual(h.state, .connected)
+        XCTAssertEqual(h.state, .republishing)
         XCTAssertFalse(h.sut.isConnected, "not connected until the recovery completes")
         await h.sut.disconnect()
 

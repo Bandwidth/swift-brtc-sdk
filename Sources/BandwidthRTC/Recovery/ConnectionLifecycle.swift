@@ -91,6 +91,12 @@ final class ConnectionLifecycle: @unchecked Sendable {
         case connected
         /// Recovery attempts are running.
         case recovering
+        /// A recovery attempt has brought the session back and rebuilt the peers; the published
+        /// streams are being offered again, and the recovery completes next
+        /// (`recoveryComplete(recovery:markConnected:)`). The session is established, as in
+        /// `connected`, but the recovery is still under way: application actions fail at once and
+        /// a connect() waits for its outcome. A loss here continues the same recovery.
+        case republishing
     }
 
     enum Decision: Equatable {
@@ -202,10 +208,9 @@ final class ConnectionLifecycle: @unchecked Sendable {
         return recoveryUnderWayHoldingLock
     }
 
-    /// The test itself; the caller holds `lock`. `reconnectingTold` is claimed as the recovery
-    /// starts and cleared at its completion (or with the session).
+    /// The test itself; the caller holds `lock`.
     private var recoveryUnderWayHoldingLock: Bool {
-        return state == .recovering || (state == .connected && reconnectingTold)
+        return state == .recovering || state == .republishing
     }
 
     var isLeaveRequested: Bool {
@@ -299,12 +304,12 @@ final class ConnectionLifecycle: @unchecked Sendable {
                 waiters.append(continuation)
                 lock.unlock()
                 return
+            case .republishing:
+                waiters.append(continuation)
+                lock.unlock()
+                return
             case .connected:
-                if recoveryUnderWayHoldingLock {
-                    waiters.append(continuation)
-                    lock.unlock()
-                    return
-                }
+                break
             case .idle, .connecting:
                 lock.unlock()
                 continuation.resume(throwing: BandwidthRTCError.notConnected)
@@ -605,7 +610,9 @@ final class ConnectionLifecycle: @unchecked Sendable {
             recoverySerial &+= 1
             connectSetup.handOver = .pending
             return .startRecovery
-        case .connected:
+        case .connected, .republishing:
+            // During the republish the loss continues the same recovery: its baseline is kept
+            // (`recoveryBaseline`) and onReconnecting is not delivered again (`claimReconnecting`)
             if loss.isTerminal {
                 // No session from here on: a second loss before the teardown finishes is ignored.
                 // A connect() still waiting for the first ready fails with the terminal error as
@@ -676,10 +683,11 @@ final class ConnectionLifecycle: @unchecked Sendable {
     /// connected. It must not call back into the lifecycle.
     func recoveryComplete(recovery: Int, markConnected: () -> Void) -> Bool {
         lock.lock()
-        guard state == .connected, recoverySerial == recovery else {
+        guard state == .republishing || state == .connected, recoverySerial == recovery else {
             lock.unlock()
             return false
         }
+        state = .connected
         markConnected()
         let pending = waiters
         waiters.removeAll()
@@ -730,7 +738,7 @@ final class ConnectionLifecycle: @unchecked Sendable {
             pendingLoss = nil
             return .lost(missed)
         }
-        state = .connected
+        state = .republishing
         return .back
     }
 
@@ -793,11 +801,12 @@ final class ConnectionLifecycle: @unchecked Sendable {
         return state == .recovering || reconnectingTold || reconnectedInFlight
     }
 
-    /// Whether the session is established. False once a later loss has started another recovery.
+    /// Whether the session is established: connected, or republishing after a recovery. False
+    /// once a later loss has started another recovery.
     var isConnectedState: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return state == .connected
+        return state == .connected || state == .republishing
     }
 
     // MARK: connect() during a recovery
