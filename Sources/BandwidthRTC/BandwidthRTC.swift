@@ -330,9 +330,9 @@ public final class BandwidthRTCClient: @unchecked Sendable {
     /// stream starts the trace, last stream ends it" has to be decided atomically.
     private let inCallLock = NSLock()
 
-    /// Ids of the subscribe call streams currently available (held by the application): a stream
-    /// delivered again while held is not shown again. The in-call trace runs exactly while this is
-    /// non-empty. Emptied when the session's peer connections go.
+    /// Ids of the subscribe call streams currently available. The in-call trace runs exactly while
+    /// this is non-empty. Emptied when the session's peer connections go. A stream delivered again
+    /// while held is refused by `callStreams` (`CallStreamRegistry`), not here.
     private var activeCallStreamIds: Set<String> = []
     private var inCallStatsTraceTask: Task<Void, Never>?
 
@@ -783,19 +783,15 @@ public final class BandwidthRTCClient: @unchecked Sendable {
 
     // MARK: - Private: In-Call Stats Trace
 
-    /// A subscribe call stream appeared. Returns false for one already held (shown, and its
-    /// `onStreamUnavailable` not delivered yet): a duplicate. The first one starts the trace.
-    private func callStreamAvailable(_ streamId: String) -> Bool {
+    /// A subscribe call stream appeared. The first one starts the trace.
+    private func callStreamAvailable(_ streamId: String) {
         inCallLock.lock()
         defer { inCallLock.unlock() }
         let wasIdle = activeCallStreamIds.isEmpty
-        guard activeCallStreamIds.insert(streamId).inserted else {
-            return false
-        }
+        activeCallStreamIds.insert(streamId)
         if wasIdle {
             startInCallStatsTraceLocked()
         }
-        return true
     }
 
     /// A subscribe call stream went away. The last one ends the trace.
