@@ -9,6 +9,9 @@ import XCTest
 /// by a lost connection is unchanged (`notConnected`, the signal to publish again once the session
 /// is back: RecoveryNothingQueuedTests), and so is a `publish()` kept across a loss
 /// (RecoveryWrittenPublishTests).
+///
+/// What holds in every case (nothing of the stream is kept, no callback follows, and after
+/// disconnect() a new session's connect() and publish() go through) is checked once, in case (a).
 final class DisconnectWhilePublishingTests: XCTestCase {
 
     private let expected = BandwidthRTCError.publishFailed("disconnect() was called while publishing")
