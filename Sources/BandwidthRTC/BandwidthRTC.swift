@@ -2307,7 +2307,8 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             let answerSdp = try await pcManager.handleSubscribeSdpOffer(
                 sdpOffer: notification.sdpOffer,
                 sdpRevision: notification.sdpRevision,
-                metadata: notification.trackMetadata
+                metadata: notification.trackMetadata,
+                streamMetadata: notification.streamMetadata
             )
 
             // An offer still being applied when the application called disconnect() is dropped:
