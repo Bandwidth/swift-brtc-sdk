@@ -106,15 +106,22 @@ final class CallStatsTraceTests: XCTestCase {
             audioDevice: MockMixingAudioDevice()
         )
         sut.callStatsTraceInterval = 300
+        sut.recoveryClock = ManualRecoveryClock()
+        // The recovery stays in its first attempt, so the only read is the lost session's final one
+        sig.holdRecoverSession = true
         try await sut.connect(authParams: validAuthParams)
 
         sig.triggerEvent("close")
-        await wait { pcManager.getCallStatsCallCount >= 1 }
+        await wait { pcManager.getCallStatsCallCount >= 1 && sig.isRecoverSessionPending }
 
         XCTAssertEqual(pcManager.getCallStatsCallCount, 1)
         XCTAssertEqual(pcManager.getCallStatsCleanupCallCountArgs, [0])
+        await sut.disconnect()
+        sig.releaseRecoverSession(with: .failure(BandwidthRTCError.webSocketDisconnected))
     }
 
+    /// A recovery that never brings the session back leaves no trace running, so a disconnect()
+    /// after the close reads nothing more (the attempts that go on after it read nothing either).
     func testReadsTheFinalSnapshotOnceWhenDisconnectFollowsASocketClose() async throws {
         let sig = MockSignalingClient()
         let pcManager = MockPeerConnectionManager()
@@ -124,12 +131,21 @@ final class CallStatsTraceTests: XCTestCase {
             audioDevice: MockMixingAudioDevice()
         )
         sut.callStatsTraceInterval = 300
+        let clock = ManualRecoveryClock()
+        sut.recoveryClock = clock
         try await sut.connect(authParams: validAuthParams)
+        sig.connectScript = { attempt in
+            if attempt != nil {
+                throw BandwidthRTCError.connectionFailed("refused")
+            }
+        }
 
         sig.triggerEvent("close")
-        await wait { pcManager.getCallStatsCallCount >= 1 }
+        await wait { pcManager.getCallStatsCallCount >= 1 && clock.sleeperCount == 1 }
         await sut.disconnect()
 
+        // The attempts go on quietly after disconnect(), only to send the leave; none reads stats
+        XCTAssertFalse(sut.isConnected)
         XCTAssertEqual(pcManager.getCallStatsCallCount, 1)
     }
 
@@ -158,7 +174,7 @@ final class CallStatsTraceTests: XCTestCase {
         XCTAssertEqual(pcManager.cleanupCallCount, 1)
     }
 
-    func testReadsAFinalSnapshotOfTheOldSessionBeforeAReconnectResetsThePeerConnections() async throws {
+    func testReadsAFinalSnapshotOfTheLostSessionBeforeTheRecoveryReplacesThePeerConnections() async throws {
         let sig = MockSignalingClient()
         let pcManager = MockPeerConnectionManager()
         let sut = BandwidthRTCClient(
@@ -167,15 +183,14 @@ final class CallStatsTraceTests: XCTestCase {
             audioDevice: MockMixingAudioDevice()
         )
         sut.callStatsTraceInterval = 300
-        sut.reconnectBaseDelay = 0.02
+        sut.recoveryClock = ManualRecoveryClock()
         try await sut.connect(authParams: validAuthParams)
 
-        let retryableClose = (try? JSONEncoder().encode(WebSocketCloseInfo(closeCode: 1001))) ?? Data()
-        sig.triggerEvent("close", data: retryableClose)
-        // The injected manager is reset on the first connect too, so the reconnect is the second reset
-        await wait { pcManager.resetPeerConnectionsCallCount >= 2 }
+        sig.triggerEvent("close", data: closeData(closeCode: 1001))
+        await wait { pcManager.closeRetiredPeerConnectionsCallCount >= 1 && sut.lifecycle.currentState == .connected }
 
-        XCTAssertEqual(pcManager.getCallStatsResetCallCountArgs, [1])
+        // One final read, made before the recovery built the replacement pair
+        XCTAssertEqual(pcManager.getCallStatsBeginPeerReplacementCallCountArgs, [0])
         await sut.disconnect()
     }
 }
