@@ -31,7 +31,17 @@ final class PeerConnectionManager: NSObject, @unchecked Sendable {
     // MARK: - Stream Tracking
 
     private var publishedStreams: [String: RTCMediaStream] = [:]
+
+    /// A peer pair a recovery has replaced but not yet closed; see `beginPeerReplacement()`.
+    private struct RetiredPeers {
+        let peerConnections: [RTCPeerConnection]
+        let dataChannels: [RTCDataChannel]
+    }
+    /// Every pair replaced since the last successful recovery, oldest first.
+    private var retiredPeers: [RetiredPeers] = []
     private var subscribedTrackMetadata: [String: TrackMetadata] = [:]
+    /// Caller details the gateway listed by stream id (`streamMetadata` on a subscribe offer).
+    private var subscribedStreamMetadata: [String: TrackMetadata] = [:]
     private(set) var subscribeSdpRevision: Int = 0
     /// SDP revision for gateway-initiated ICE restarts on the publishing connection. Tracked
     /// separately from `subscribeSdpRevision` since the two peer connections renegotiate
@@ -46,8 +56,13 @@ final class PeerConnectionManager: NSObject, @unchecked Sendable {
     var onSubscribingIceConnectionStateChange: ((RTCIceConnectionState) -> Void)?
     var onDtmfSent: ((DtmfSentEvent) -> Void)?
 
+    /// Called on every heartbeat `PING` the gateway sends on a data channel.
+    var onHeartbeat: (() -> Void)?
+
     // ICE connected flag — used to await publish PC readiness before offerSdp
     private(set) var publishIceConnected = false
+    /// Same for the subscribe peer; a recovery is complete only once both peers are connected.
+    private(set) var subscribeIceConnected = false
 
     /// Whether a retained track can be re-attached as-is. A seam for tests, which have no way to
     /// synthesize an ended local audio track.
@@ -158,11 +173,39 @@ final class PeerConnectionManager: NSObject, @unchecked Sendable {
         }
     }
 
+    /// Wait for the subscribe peer connection's ICE to reach connected/completed, polling like
+    /// `waitForPublishIceConnected`. Throws `BandwidthRTCError.connectionFailed` after 10 seconds.
+    func waitForSubscribeIceConnected() async throws {
+        let timeoutSeconds: TimeInterval = 10
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while !subscribeIceConnected {
+            if Date() >= deadline {
+                throw BandwidthRTCError.connectionFailed("Subscribe ICE connection timed out after \(Int(timeoutSeconds))s")
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+
     // MARK: - Initial SDP Handshake
 
     /// Answer an initial SDP offer from the server (no tracks attached).
     /// Called during connect/init for both publish and subscribe PCs.
-    func answerInitialOffer(sdpOffer: String, pcType: PeerConnectionType) async throws -> String {
+    func answerInitialOffer(
+        sdpOffer: String,
+        pcType: PeerConnectionType,
+        metadata: [String: TrackMetadata]? = nil,
+        streamMetadata: [String: TrackMetadata]? = nil
+    ) async throws -> String {
+        // A subscribe offer can carry a call already (a session in a call): its details are kept
+        // for the stream the offer adds, as for a later offer
+        if pcType == .subscribe {
+            if let metadata {
+                subscribedTrackMetadata.merge(metadata) { _, new in new }
+            }
+            if let streamMetadata {
+                subscribedStreamMetadata.merge(streamMetadata) { _, new in new }
+            }
+        }
         let pc: RTCPeerConnection?
         switch pcType {
         case .publish: pc = publishingPC
@@ -731,6 +774,7 @@ final class PeerConnectionManager: NSObject, @unchecked Sendable {
     // MARK: - Cleanup
 
     func cleanup() {
+        closeRetiredPeerConnections()
         closePeerConnections()
 
         // Stop all tracks
@@ -745,6 +789,7 @@ final class PeerConnectionManager: NSObject, @unchecked Sendable {
     private func closePeerConnections() {
         stopAudioStatsLogging()
         subscribedTrackMetadata.removeAll()
+        subscribedStreamMetadata.removeAll()
 
         for dc in [publishHeartbeatDC, publishDiagnosticsDC, subscribeHeartbeatDC, subscribeDiagnosticsDC].compactMap({ $0 }) {
             log.debug("Closing data channel: \(dc.label)")
@@ -760,14 +805,91 @@ final class PeerConnectionManager: NSObject, @unchecked Sendable {
         publishingPC = nil
         subscribingPC = nil
 
+        resetNegotiationState()
+    }
+
+    private func resetNegotiationState() {
         subscribeSdpRevision = 0
         publishSdpRevision = 0
         publishIceConnected = false
+        subscribeIceConnected = false
+    }
+
+    /// Builds a new peer pair for a recovery while the current pair stays open, so the remote
+    /// tracks the application's streams hold are not ended before the new ones are attached.
+    /// The previous pair is kept until `closeRetiredPeerConnections()`. If an earlier recovery
+    /// attempt built a pair that never completed, that unfinished pair is retired too rather than
+    /// closed: its remote track may already be in an application's stream, and it stays live
+    /// until a later pair's track replaces it. Events from a retired pair are ignored: the
+    /// delegate only acts for the current `publishingPC`/`subscribingPC`.
+    func beginPeerReplacement() throws {
+        retiredPeers.append(RetiredPeers(
+            peerConnections: [publishingPC, subscribingPC].compactMap { $0 },
+            dataChannels: [publishHeartbeatDC, publishDiagnosticsDC, subscribeHeartbeatDC, subscribeDiagnosticsDC].compactMap { $0 }
+        ))
+        stopAudioStatsLogging()
+        subscribedTrackMetadata.removeAll()
+        subscribedStreamMetadata.removeAll()
+        publishHeartbeatDC = nil
+        publishDiagnosticsDC = nil
+        subscribeHeartbeatDC = nil
+        subscribeDiagnosticsDC = nil
+        publishingPC = nil
+        subscribingPC = nil
+        resetNegotiationState()
+        try setupPublishingPeerConnection()
+        try setupSubscribingPeerConnection()
+        log.info("Replacement peer connections built; previous pair still open")
+    }
+
+    /// Closes every pair `beginPeerReplacement()` retired. A no-op when none is waiting.
+    func closeRetiredPeerConnections() {
+        guard !retiredPeers.isEmpty else {
+            return
+        }
+        let retired = retiredPeers
+        retiredPeers = []
+        for pair in retired {
+            for dc in pair.dataChannels {
+                dc.close()
+            }
+            for pc in pair.peerConnections {
+                pc.close()
+            }
+        }
+        log.info("Previous peer connections closed (\(retired.count) pair(s))")
+    }
+
+    /// msid of every published stream, for `recoverSession`.
+    func publishedStreamIds() -> [String] {
+        return publishedStreams.keys.sorted()
+    }
+
+    /// Remote track id to the mid of the subscribe m-section it was negotiated on, for every
+    /// subscribe transceiver that has both. Read before the peers are reset for a recovery.
+    func subscribeMids() -> [String: String] {
+        guard let pc = subscribingPC else {
+            return [:]
+        }
+        var mids: [String: String] = [:]
+        for transceiver in pc.transceivers where !transceiver.mid.isEmpty {
+            mids[transceiver.receiver.track?.trackId ?? ""] = transceiver.mid
+        }
+        mids.removeValue(forKey: "")
+        return mids
+    }
+
+    /// An empty stream owned by this manager's factory, which outlives every peer connection. The
+    /// SDK puts each remote call track into one of these so the stream the application holds is
+    /// never one a peer connection owns.
+    func makeRemoteStreamContainer(streamId: String) -> RTCMediaStream {
+        return factory.mediaStream(withStreamId: streamId)
     }
 
     /// Discard the dead peer connections and build fresh ones for a reconnect, keeping the
     /// factory, audio device, and retained published streams.
     func resetPeerConnections() throws {
+        closeRetiredPeerConnections()
         closePeerConnections()
         try setupPublishingPeerConnection()
         try setupSubscribingPeerConnection()
@@ -785,18 +907,20 @@ final class PeerConnectionManager: NSObject, @unchecked Sendable {
             for track in stream.audioTracks {
                 let liveTrack: RTCAudioTrack
                 if isTrackLive(track) {
+                    // Reused as it is, so a muted mic stays muted
                     liveTrack = track
                 } else {
                     // A track that ended while disconnected produces a sender that never sends
                     // RTP, so the gateway never sees media even though the SDP looks correct.
-                    // Re-acquire it from the factory instead of re-attaching the dead one.
+                    // Re-acquire it from the factory instead of re-attaching the dead one, and
+                    // carry the mute state (`isEnabled`) over to it.
                     log.info("Re-acquiring ended audio track \(track.trackId)")
                     let source = factory.audioSource(with: nil)
                     liveTrack = factory.audioTrack(with: source, trackId: track.trackId)
+                    liveTrack.isEnabled = track.isEnabled
                     stream.removeAudioTrack(track)
                     stream.addAudioTrack(liveTrack)
                 }
-                liveTrack.isEnabled = true
                 pc.add(liveTrack, streamIds: [streamId])
             }
         }
@@ -817,6 +941,10 @@ extension PeerConnectionManager: RTCPeerConnectionDelegate {
         log.debug("Signaling state: \(stateChanged.rawValue)")
     }
 
+    // Stream added and removed are delivered to the client with DispatchQueue.main.async. The
+    // client's recovery depends on that queue: it waits for the events queued while an offer is
+    // applied by hopping to the main queue (BandwidthRTCClient.awaitQueuedStreamEvents()). Deliver
+    // them on another queue and that wait must change with it.
     func peerConnection(_ peerConnection: RTCPeerConnection, didAdd stream: RTCMediaStream) {
         let pcType = peerConnection === publishingPC ? "publish" : peerConnection === subscribingPC ? "subscribe" : "unknown"
         log.info("Stream added on \(pcType) PC: \(stream.streamId) (audio=\(stream.audioTracks.count), video=\(stream.videoTracks.count))")
@@ -829,13 +957,14 @@ extension PeerConnectionManager: RTCPeerConnectionDelegate {
         var mediaTypes: [MediaType] = []
         if !stream.audioTracks.isEmpty { mediaTypes.append(.audio) }
 
-        // Look up track metadata by the first audio track's id (gateway adds exactly one audio track per call)
-        var trackMetadata: TrackMetadata?
+        // The call's details: the gateway's entry for the stream id first (streamMetadata), then
+        // the one for the first audio track's id (the gateway adds exactly one audio track per
+        // call). Each entry is used once.
+        var trackMetadata = subscribedStreamMetadata.removeValue(forKey: stream.streamId)
         if let firstAudioTrack = stream.audioTracks.first {
-            trackMetadata = subscribedTrackMetadata[firstAudioTrack.trackId]
-            // Consume the metadata once used
-            if trackMetadata != nil {
-                subscribedTrackMetadata.removeValue(forKey: firstAudioTrack.trackId)
+            let byTrack = subscribedTrackMetadata.removeValue(forKey: firstAudioTrack.trackId)
+            if trackMetadata == nil {
+                trackMetadata = byTrack
             }
         }
 
@@ -846,6 +975,12 @@ extension PeerConnectionManager: RTCPeerConnectionDelegate {
 
     func peerConnection(_ peerConnection: RTCPeerConnection, didRemove stream: RTCMediaStream) {
         log.info("Stream removed: \(stream.streamId)")
+        // Only the current subscribing peer reports a call that ended. A pair retired by a
+        // recovery is closed as the recovery completes; what it reports changes nothing.
+        guard peerConnection === subscribingPC else {
+            log.debug("Stream removal on a retired peer connection - ignored")
+            return
+        }
 
         DispatchQueue.main.async { [weak self] in
             self?.onStreamUnavailable?(stream.streamId)
@@ -881,6 +1016,7 @@ extension PeerConnectionManager: RTCPeerConnectionDelegate {
             onSubscribingIceConnectionStateChange?(newState)
             // Start audio stats logging when subscribe PC connects
             if newState == .connected || newState == .completed {
+                subscribeIceConnected = true
                 startAudioStatsLogging()
             }
         }
@@ -937,6 +1073,7 @@ extension PeerConnectionManager: RTCDataChannelDelegate {
             let pong = RTCDataBuffer(data: "PONG".data(using: .utf8)!, isBinary: false)
             dataChannel.sendData(pong)
             log.debug("Heartbeat PONG sent")
+            onHeartbeat?()
         }
     }
 }

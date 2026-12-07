@@ -2,9 +2,10 @@ import XCTest
 @testable import BandwidthRTC
 
 /// The gateway derives the device identity from the `uniqueId` query param, so it must stay the
-/// same for every connect() of one BandwidthRTCClient (including reconnects); otherwise the
+/// same for every connect() of one BandwidthRTCClient (including recovery connects); otherwise the
 /// gateway sees each reconnect as a different device and rejects it with 409 while the previous
-/// device is still connected.
+/// device is still connected. It never changes for the life of the instance, whatever happens to
+/// the connection (Recovery/RecoveryIdentityTests).
 final class UniqueIdTests: XCTestCase {
 
     private let authParams = RtcAuthParams(endpointToken: "test-token-abc")
