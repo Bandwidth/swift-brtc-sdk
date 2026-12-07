@@ -251,7 +251,7 @@ final class RecoveryTriggerTests: XCTestCase {
 
         XCTAssertEqual(h.state, .connected)
         XCTAssertTrue(h.sut.isConnected)
-        XCTAssertTrue(h.sut.hasActiveCall)
+        XCTAssertTrue(h.sut.callStreams.contains("call-1"), "the call stream is still held")
         XCTAssertEqual(h.events.timeline, before, "no callback, no signaling call")
         XCTAssertEqual(h.events.remoteDisconnectedCount, 0)
         XCTAssertEqual(h.connectAttempts, [nil])
