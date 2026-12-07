@@ -1430,7 +1430,9 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             }
             emptyContainer()
         }
-        for event in recovered where !lifecycle.hasLeft(session: session) {
+        // A stream that ended after the list was taken (reported then, and no longer held) is not
+        // reported recovered after its onStreamUnavailable
+        for event in recovered where !lifecycle.hasLeft(session: session) && callStreams.stream(for: event.streamId) == event.stream {
             callStreamAvailable(event.streamId)
             onStreamRecovered?(event)
         }
@@ -1615,7 +1617,9 @@ public final class BandwidthRTCClient: @unchecked Sendable {
             metadata: metadata,
             makeContainer: { pcm.makeRemoteStreamContainer(streamId: $0) }
         )
-        if lifecycle.isRecovering {
+        // Until the recovery has completed (the republish step included) the completion batch
+        // reports what happened to each stream
+        if lifecycle.isRecoveryUnderWay {
             return
         }
         switch outcome {
@@ -1659,10 +1663,11 @@ public final class BandwidthRTCClient: @unchecked Sendable {
         }
     }
 
-    /// The subscribe peer removed a remote stream: its call ended. While recovering, the old peers
-    /// are being replaced and the outcome for each stream is decided when the recovery completes.
+    /// The subscribe peer removed a remote stream: its call ended. Until the recovery has completed
+    /// (while the old peers are replaced, and while the published streams are offered again) the
+    /// outcome for each stream is decided and reported when the recovery completes.
     private func remoteStreamRemoved(_ streamId: String) {
-        if lifecycle.isRecovering {
+        if lifecycle.isRecoveryUnderWay {
             if callStreams.contains(streamId), !callStreams.isAnnounced(streamId) {
                 // A stream that became new during the recovery and ended before it completed: the
                 // application was never told about it, so it is dropped with no callback
