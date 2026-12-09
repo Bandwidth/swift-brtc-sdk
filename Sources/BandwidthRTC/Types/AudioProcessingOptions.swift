@@ -8,10 +8,18 @@ public struct AudioProcessingOptions: Sendable {
 
     // MARK: - AVAudioSession mode / hardware processing
 
-    /// AVAudioSession mode used when initializing the audio device.
-    /// `.voiceChat` (default) enables Apple's hardware AEC and noise suppression.
-    /// Set to `.default` or `.measurement` to disable hardware processing.
+    /// AVAudioSession mode used when initializing the audio device. `.voiceChat` (default) tunes
+    /// the session for a voice call. On its own it does not turn on echo cancellation: that is
+    /// `voiceProcessing`.
     public var audioSessionMode: AVAudioSession.Mode
+
+    /// Apple's voice processing on the SDK's audio engine (default `true`): echo cancellation, so
+    /// the other side does not hear itself back when this device plays on the speaker; automatic
+    /// gain control of the microphone; and ducking (lowering) of other apps' audio during the
+    /// call. Set to `false` to keep the audio as it was before this option existed (no echo
+    /// cancellation). If the system cannot turn it on, the call goes ahead without it and the
+    /// SDK logs an error.
+    public var voiceProcessing: Bool
 
     /// AVAudioSession category options (e.g. `.allowBluetoothHFP`, `.defaultToSpeaker`).
     public var audioSessionCategoryOptions: AVAudioSession.CategoryOptions
@@ -60,7 +68,8 @@ public struct AudioProcessingOptions: Sendable {
         outputChannels: Int = 1,
         useLowLatency: Bool = false,
         preferredIOBufferDuration: TimeInterval? = nil,
-        manualAudioSessionActivation: Bool = false
+        manualAudioSessionActivation: Bool = false,
+        voiceProcessing: Bool = true
     ) {
         self.audioSessionMode = audioSessionMode
         self.audioSessionCategoryOptions = audioSessionCategoryOptions
@@ -71,5 +80,6 @@ public struct AudioProcessingOptions: Sendable {
         self.useLowLatency = useLowLatency
         self.preferredIOBufferDuration = preferredIOBufferDuration
         self.manualAudioSessionActivation = manualAudioSessionActivation
+        self.voiceProcessing = voiceProcessing
     }
 }

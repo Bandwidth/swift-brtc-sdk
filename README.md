@@ -270,7 +270,8 @@ Nested inside `RtcOptions.audioProcessing`.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `audioSessionMode` | `AVAudioSession.Mode` | `.voiceChat` | AVAudioSession mode. `.voiceChat` enables Apple hardware AEC and noise suppression; use `.default` or `.measurement` to disable |
+| `audioSessionMode` | `AVAudioSession.Mode` | `.voiceChat` | AVAudioSession mode. `.voiceChat` tunes the session for a voice call; on its own it does not turn on echo cancellation (see `voiceProcessing`) |
+| `voiceProcessing` | `Bool` | `true` | Apple's voice processing on the SDK's audio engine: echo cancellation (the other side does not hear itself back from this device's speaker), automatic gain control of the microphone, and ducking of other apps' audio during the call. `false` keeps the audio without echo cancellation, as before this option existed. If the system cannot turn it on, the call goes ahead without it and an error is logged |
 | `audioSessionCategoryOptions` | `AVAudioSession.CategoryOptions` | `[.allowBluetoothHFP]` | AVAudioSession category options (e.g. add `.defaultToSpeaker` to route audio to the loudspeaker) |
 | `inputSampleRate` | `Double` | `48000` | Recording sample rate in Hz. 48 kHz matches WebRTC's Opus rate and avoids a resampling step |
 | `outputSampleRate` | `Double` | `48000` | Playout sample rate in Hz |
@@ -306,7 +307,7 @@ This SDK follows [SemVer 2.0.0](https://semver.org/#semantic-versioning-200). Ea
 > **Every PR must bump the `VERSION` file.** CI will fail if you don't.
 
 1. Make your changes.
-2. Open `VERSION` at the repo root and increment the version (e.g. `1.0.1` → `1.0.2`). Use patch for bug fixes, minor for new features, major for breaking changes.
+2. Open `VERSION` at the repo root and increment the version (e.g. `1.0.1` → `1.0.2`). Use patch for bug fixes, minor for new features, major for breaking changes. Update `Sources/BandwidthRTC/SDKVersion.swift` to the same version (`SDKVersionTests` fails if they differ).
 3. Open your PR — `build.yml` enforces that the new version is strictly greater than `main`.
 
 ### Running Unit Tests
