@@ -532,6 +532,20 @@ final class MixingAudioDeviceVoiceProcessingTests: XCTestCase {
         NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: sut.engine)
         XCTAssertTrue(sut.engine.inputNode.isVoiceProcessingEnabled, "voice processing on after the engine restarted")
     }
+
+    /// With the option off, the device does not turn voice processing on, as before the option.
+    func testVoiceProcessingStaysOffWhenTheOptionIsOff() {
+        let sut = MixingAudioDevice(audioOptions: AudioProcessingOptions(voiceProcessing: false))
+        _ = sut.initialize(with: SilenceRecordingDelegate())
+        defer {
+            _ = sut.terminateDevice()
+        }
+        XCTAssertFalse(sut.engine.inputNode.isVoiceProcessingEnabled, "voice processing off when the option is off")
+    }
+
+    func testTheOptionDefaultsToOn() {
+        XCTAssertTrue(AudioProcessingOptions().voiceProcessing)
+    }
 }
 
 /// Captures frames passed to `deliverRecordedData` so tests can inspect the silence pump output.
