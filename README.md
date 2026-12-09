@@ -202,7 +202,7 @@ This SDK follows [SemVer 2.0.0](https://semver.org/#semantic-versioning-200). Ea
 > **Every PR must bump the `VERSION` file.** CI will fail if you don't.
 
 1. Make your changes.
-2. Open `VERSION` at the repo root and increment the version (e.g. `1.0.1` → `1.0.2`). Use patch for bug fixes, minor for new features, major for breaking changes.
+2. Open `VERSION` at the repo root and increment the version (e.g. `1.0.1` → `1.0.2`). Use patch for bug fixes, minor for new features, major for breaking changes. Update `Sources/BandwidthRTC/SDKVersion.swift` to the same version (`SDKVersionTests` fails if they differ).
 3. Open your PR — `build.yml` enforces that the new version is strictly greater than `main`.
 
 ### Running Unit Tests
