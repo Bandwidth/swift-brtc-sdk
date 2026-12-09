@@ -508,6 +508,32 @@ final class MixingAudioDeviceTests: XCTestCase {
     }
 }
 
+/// Voice processing (echo cancellation, automatic gain control) on the engine's input node.
+final class MixingAudioDeviceVoiceProcessingTests: XCTestCase {
+
+    /// With the default options, voice processing is on once the device is initialized, before
+    /// the engine starts.
+    func testVoiceProcessingIsOnAfterInitializeWithTheDefaultOptions() {
+        let sut = MixingAudioDevice()
+        _ = sut.initialize(with: SilenceRecordingDelegate())
+        defer {
+            _ = sut.terminateDevice()
+        }
+        XCTAssertTrue(sut.engine.inputNode.isVoiceProcessingEnabled, "voice processing on after initialize()")
+    }
+
+    /// It stays on after the engine restarts for a configuration change (a route change).
+    func testVoiceProcessingStaysOnAfterAnEngineConfigurationChange() {
+        let sut = MixingAudioDevice()
+        _ = sut.initialize(with: SilenceRecordingDelegate())
+        defer {
+            _ = sut.terminateDevice()
+        }
+        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: sut.engine)
+        XCTAssertTrue(sut.engine.inputNode.isVoiceProcessingEnabled, "voice processing on after the engine restarted")
+    }
+}
+
 /// Captures frames passed to `deliverRecordedData` so tests can inspect the silence pump output.
 private final class SilenceRecordingDelegate: NSObject, RTCAudioDeviceDelegate {
     private let lock = NSLock()
