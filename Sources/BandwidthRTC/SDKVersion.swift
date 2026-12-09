@@ -3,5 +3,5 @@
 // VERSION updates this line with it. It is a checked-in constant, not generated at build time, so
 // apps that add this package need no build plugin (and so no plugin trust step in their CI).
 enum SDKVersion {
-    static let current = "1.6.1-ios"
+    static let current = "1.6.2-ios"
 }
