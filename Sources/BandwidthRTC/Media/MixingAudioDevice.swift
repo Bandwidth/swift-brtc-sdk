@@ -138,6 +138,9 @@ public final class MixingAudioDevice: NSObject, RTCAudioDevice {
         } catch {
             log.error("AVAudioSession config failed: \(error)")
         }
+        // Before any node is attached, any input format is read and the engine starts: turning it
+        // on reconfigures the engine's I/O unit and can change the input format
+        enableVoiceProcessingIfRequested()
         setupSourceNode()                   // attach before engine starts → no mid-run reconfig
         setupEngineConfigurationObserver()  // safety net for real-device route changes
         isInitialized = true
@@ -301,6 +304,8 @@ public final class MixingAudioDevice: NSObject, RTCAudioDevice {
         }
         micConverter = nil
         micConversionBuf = nil
+        // A reconfigured I/O unit is expected to keep voice processing; turned on again if it did not
+        enableVoiceProcessingIfRequested()
         setupSourceNode()
         startEngineIfNeeded()
         if isRecording {
@@ -308,6 +313,21 @@ public final class MixingAudioDevice: NSObject, RTCAudioDevice {
         }
         if isPlaying {
             installPlayoutTap()
+        }
+    }
+
+    /// Turns on Apple's voice processing (echo cancellation, automatic gain control) on the input
+    /// node, which also turns it on for the output, when `audioOptions.voiceProcessing` asks for
+    /// it. A failure is logged and the call goes ahead without it.
+    private func enableVoiceProcessingIfRequested() {
+        guard audioOptions.voiceProcessing, !engine.inputNode.isVoiceProcessingEnabled else {
+            return
+        }
+        do {
+            try engine.inputNode.setVoiceProcessingEnabled(true)
+            log.debug("Voice processing enabled")
+        } catch {
+            log.error("Voice processing could not be enabled - no echo cancellation: \(error)")
         }
     }
 
